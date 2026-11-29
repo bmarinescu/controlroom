@@ -1,5 +1,6 @@
 {
   "name": "controlroom",
+  "description": "controlroom: a job queue, resource broker and dashboard for one workstation shared by AI agents, with an Agent Skill that teaches agents to use it.",
   "owner": {
     "name": "bmarinescu"
   },
