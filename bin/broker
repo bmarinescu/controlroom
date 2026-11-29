@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""The resource broker entry point: `broker --help`, docs/REFERENCE.md. Standard library only."""
+
+import sys
+from pathlib import Path
+
+
+def run() -> int:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from controlroom.broker import main
+
+    return main(sys.argv[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(run())

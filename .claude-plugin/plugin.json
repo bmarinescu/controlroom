@@ -1,0 +1,7 @@
+{
+  "name": "controlroom",
+  "description": "GPU job queue, cgroup resource broker and local dashboard for a shared Linux workstation.",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": "https://github.com/bmarinescu/controlroom"
+}

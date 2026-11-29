@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Control room</title>
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 20 20" aria-hidden="true"><rect x="1.5" y="1.5" width="17" height="17" rx="4.5" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="5" y="9.4" width="2.6" height="5.6" rx="1" fill="currentColor"/><rect x="8.7" y="5" width="2.6" height="10" rx="1" fill="currentColor"/><rect x="12.4" y="7.4" width="2.6" height="7.6" rx="1" fill="currentColor"/></svg>
+    <span class="name">Control room</span>
+    <span class="host" id="host"></span>
+  </div>
+  <nav class="chips" id="chips" aria-label="Projects"></nav>
+  <div class="tools">
+    <span class="fresh" id="fresh" title="When the page last heard from its server"></span>
+    <button class="btn ghost" id="lock" type="button"></button>
+    <button class="btn ghost icon" id="theme" type="button" aria-label="Theme"></button>
+  </div>
+</header>
+<main>
+  <div id="banners" class="banners"></div>
+  <section id="machine" class="machine" aria-label="Machine"></section>
+  <section id="project" class="card projecthead" hidden></section>
+  <div class="cols">
+    <div class="col main">
+      <section class="card" id="running" aria-label="Running now"></section>
+      <section class="card" id="queue" aria-label="Queue"></section>
+      <section class="card" id="history" aria-label="History"></section>
+    </div>
+    <div class="col side">
+      <section class="card" id="holds" aria-label="Holds"></section>
+      <section class="card" id="alerts" aria-label="Alerts"></section>
+      <section class="card" id="projects" aria-label="Projects"></section>
+      <section class="card" id="locks" aria-label="Locks and slots"></section>
+      <section class="card" id="notes" aria-label="Agents' notes"></section>
+    </div>
+  </div>
+  <footer class="foot" id="foot"></footer>
+</main>
+<dialog id="dlg"></dialog>
+<div id="tip" class="tip" role="tooltip" hidden></div>
+<div id="toast" class="toast" role="status" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>

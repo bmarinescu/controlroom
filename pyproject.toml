@@ -1,0 +1,21 @@
+[project]
+name = "controlroom"
+version = "0.1.0"
+description = "One front door for heavy work on a shared workstation: a GPU job queue, a resource broker and the page that shows and steers both."
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+controlroom = "controlroom.cli:entry"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100

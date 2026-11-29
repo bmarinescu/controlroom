@@ -1,0 +1,13 @@
+{
+  "name": "controlroom",
+  "owner": {
+    "name": "bmarinescu"
+  },
+  "plugins": [
+    {
+      "name": "controlroom",
+      "source": "./",
+      "description": "GPU job queue, cgroup resource broker and local dashboard for a shared Linux workstation."
+    }
+  ]
+}
