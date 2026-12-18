@@ -248,11 +248,34 @@ def history(p: G.Paths) -> list[dict]:
 
 
 def test_history_survives_a_power_cut(p):
-    """NULs before a row keep the row; half a row and blank lines are skipped."""
+    """NULs before a row keep the row; half a row, non-object JSON and blank lines are skipped."""
     p.broker.mkdir(parents=True, exist_ok=True)
     (p.broker / "history.jsonl").write_bytes(
-        b'{"name": "a"}\n' + b"\0" * 398 + b'{"name": "b"}\n{"name": "c\n\n\xff\n{"name": "d"}\n')
+        b'{"name": "a"}\n' + b"\0" * 398 + b'{"name": "b"}\n{"name": "c\n\n\xff\n'
+        b'123\n[]\nnull\n"str"\n' + b"\0" * 317 + b'\n{"name": "d"}\n' + b"\0" * 317)
     assert [row["name"] for row in B.history(p)] == ["a", "b", "d"]
+
+
+def test_history_record_survives_damaged_lines(p, monkeypatch):
+    """_record starts on a fresh line past a torn tail and drops damaged lines cleanly when
+    trimming."""
+    p.broker.mkdir(parents=True, exist_ok=True)
+    path = p.broker / "history.jsonl"
+    first = {"id": "000001-a", "name": "a", "how": "done", "code": 0, "text": "done"}
+    path.write_bytes(
+        b"42\n[]\n"
+        + b"\0" * 200 + json.dumps(first).encode() + b"\n"
+        + b'{"id": "000002-torn'
+    )
+    assert B.history(p) == [first]
+
+    # Appending past the torn tail starts a new line, and trimming drops damaged lines.
+    monkeypatch.setattr(B, "HISTORY_MAX_BYTES", 1)
+    second = {"id": "000003-b", "name": "b", "how": "done", "code": 0, "text": "done"}
+    B._record(p, second)
+    assert [r["id"] for r in B.history(p)] == ["000001-a", "000003-b"]
+    raw_lines = path.read_text().splitlines()
+    assert [json.loads(ln)["id"] for ln in raw_lines] == ["000001-a", "000003-b"]
 
 
 def test_history_is_parsed_again_only_once_it_changed(p, monkeypatch):

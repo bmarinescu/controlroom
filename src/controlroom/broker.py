@@ -278,9 +278,9 @@ _history_read: dict[Path, tuple[tuple, list[dict]]] = {}  # path -> (file_stamp,
 
 def history(p: G.Paths, keep: int = HISTORY_KEEP) -> list[dict]:
     """How leases ended, oldest first. A power cut can leave NULs before a row, or half a row: the
-    NULs are stepped over and a line that still does not read is skipped, so one bad line cannot
-    take down `broker status` and the page. The file is parsed again only once it changed
-    (file_stamp): the page asks every few seconds."""
+    NULs are removed and a line that still does not read as a JSON object is skipped, so one bad
+    line cannot take down `broker status` and the page. The file is parsed again only once it
+    changed (file_stamp): the page asks every few seconds."""
     path = p.broker / "history.jsonl"
     stamp = file_stamp(path)
     if stamp is None:
@@ -288,20 +288,14 @@ def history(p: G.Paths, keep: int = HISTORY_KEEP) -> list[dict]:
     last = _history_read.get(path)
     if last is not None and last[0] == stamp:
         return last[1][-keep:]
-    rows = []
-    for ln in path.read_text(errors="replace").splitlines():
-        try:
-            rows.append(json.loads(ln.strip("\0 ")))
-        except ValueError:
-            continue
+    rows = config.read_jsonl(path)
     _history_read[path] = (stamp, rows)
     return rows[-keep:]
 
 
 def _record(p: G.Paths, row: dict) -> None:
     path = p.broker / "history.jsonl"
-    with open(path, "a") as f:
-        f.write(json.dumps(row) + "\n")
+    config.append_jsonl(path, row)
     if path.stat().st_size > HISTORY_MAX_BYTES:
         G.write_atomic(path, "".join(json.dumps(r) + "\n" for r in history(p)).encode())
 

@@ -238,3 +238,51 @@ class Paths:
 
 def paths() -> Paths:
     return Paths(state_dir())
+
+
+def parse_jsonl_line(line: str) -> dict | None:
+    """Parse one JSONL line as a JSON object, or None if it is blank or damaged.
+
+    NUL bytes are removed first: a power cut can extend a file with zero blocks and leave the next
+    appended row glued after NULs on the same line, so removing them salvages that row.
+    """
+    cleaned = line.replace("\0", "").strip()
+    if not cleaned:
+        return None
+    try:
+        row = json.loads(cleaned)
+    except ValueError:
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    """Read every valid JSON object line from `path`, skipping blank and damaged lines."""
+    try:
+        text = path.read_text(errors="replace")
+    except FileNotFoundError:
+        return []
+    rows: list[dict] = []
+    for line in text.splitlines():
+        row = parse_jsonl_line(line)
+        if row is not None:
+            rows.append(row)
+    return rows
+
+
+def append_jsonl(path: Path, *rows: dict) -> None:
+    """Append one or more JSON object rows to `path`, starting on a fresh line if the existing
+    file is non-empty and does not end with a newline (so a torn last line or trailing NUL run
+    cannot swallow the next good row)."""
+    if not rows:
+        return
+    payload = "".join(json.dumps(row) + "\n" for row in rows).encode()
+    with open(path, "a+b") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        if size > 0:
+            f.seek(size - 1)
+            if f.read(1) != b"\n":
+                payload = b"\n" + payload
+            f.seek(0, os.SEEK_END)
+        f.write(payload)

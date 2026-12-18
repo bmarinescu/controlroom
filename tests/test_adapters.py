@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from controlroom import adapters as A
+from controlroom import config
 
 # The shape of `nvidia-smi -q -x` (driver 615, an RTX 3080), cut to what the reading takes and a
 # little around it: a power limit under gpu_ceiling_power_limit too, which is not the one shown.
@@ -254,3 +255,12 @@ def test_a_processes_parent_and_cgroup(scratch_state):
     assert A.pid_parent(os.getpid()) == os.getppid()
     assert A.pid_cgroup(os.getpid()) == A.own_cgroup().strip().split("::", 1)[1]
     assert A.pid_parent(proc.pid) is None and A.pid_cgroup(proc.pid) is None  # gone
+
+
+def test_notify_log_starts_on_a_fresh_line_past_torn_tail(scratch_state, monkeypatch):
+    monkeypatch.delenv("CONTROLROOM_NOTIFY", raising=False)
+    path = config.state_dir() / "notify.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'{"title": "old"}\n{"title": "torn')
+    A.notify("fresh", "body", False, lambda *a, **kw: None)
+    assert [r["title"] for r in config.read_jsonl(path)] == ["old", "fresh"]

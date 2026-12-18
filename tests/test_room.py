@@ -1163,6 +1163,47 @@ def test_alert_controls_through_act_update_a_running_alerts_instance(scratch_sta
     assert live.hidden_kinds() == []
 
 
+def test_alerts_survive_damaged_lines_and_nul_glued_rows(scratch_state):
+    p = config.paths()
+    now = time.time()
+    p.room.mkdir(parents=True, exist_ok=True)
+    row1 = {"key": "failed:00001-a-one:1", "kind": "job_failed", "level": "bad",
+            "project": "alpha", "title": "one failed", "text": "exit 1",
+            "urgent": True, "time": now - 30}
+    row2 = {"key": "failed:00002-b-two:2", "kind": "job_failed", "level": "bad",
+            "project": "beta", "title": "two failed", "text": "exit 2",
+            "urgent": True, "time": now - 10}
+    # Valid row, NUL-only line, valid row glued after NULs, torn line, invalid UTF-8,
+    # non-object JSON lines, and a trailing NUL run without newline.
+    (p.room / "alerts.jsonl").write_bytes(
+        json.dumps(row1).encode() + b"\n"
+        + b"\0" * 317 + b"\n"
+        + b"\0" * 317 + json.dumps(row2).encode() + b"\n"
+        + b'{"key": "half-written\n'
+        + b"\xff\xfe garbage\n"
+        + b"123\n[]\nnull\n\"text\"\n"
+        + b"\0" * 317
+    )
+    alerts = R.Alerts(p.room, None)
+    assert [r["key"] for r in alerts.recent(now)] == [
+        "failed:00002-b-two:2", "failed:00001-a-one:1"]
+    assert alerts.dismiss("failed:00001-a-one:1") == "dismissed one failed"
+    assert [r["key"] for r in alerts.recent(now)] == ["failed:00002-b-two:2"]
+
+    # Appending a new alert after a torn last line (no newline) lands on a fresh line.
+    (p.room / "alerts.jsonl").write_bytes(
+        json.dumps(row2).encode() + b'\n{"key": "torn')
+    (p.room / "alerts_seen.json").write_text("[]")
+    live = R.Alerts(p.room, None)
+    snap = G.snapshot(p)
+    live.check(snap, [], [], gpu=A.gpu_reading(), leases=[], disks=[], now=now - 5)
+    # Trigger a fresh alert (gpu_unreadable).
+    bad_gpu = {"error": "down", "at": now}
+    raised = live.check(snap, [], [], gpu=bad_gpu, leases=[], disks=[], now=now)
+    assert len(raised) == 1
+    assert [r["key"] for r in live.recent(now)] == [raised[0]["key"], row2["key"]]
+
+
 # --- the collector -------------------------------------------------------------------------------
 
 

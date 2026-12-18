@@ -1561,6 +1561,28 @@ def test_progress_from_metrics_and_from_the_estimate(tmp_path):
     assert got["eta_s"] == pytest.approx(90, abs=2)
 
 
+def test_progress_and_notes_survive_damaged_jsonl(tmp_path):
+    metrics = tmp_path / "metrics.jsonl"
+    metrics.write_bytes(
+        b'{"step": 100}\n'
+        + b"\0" * 200 + b"\n"
+        + b"\0" * 200 + b'{"step": 500, "steps_per_s": 5.0}\n'
+        + b"123\n[]\nnull\n\xff\xfe\n"
+        + b'{"step": 700'
+    )
+    c = _card("j", "running", (1, 1)) | {"progress_file": str(metrics), "total_steps": 1000}
+    got = G.progress(c)
+    assert got["step"] == 500 and got["frac"] == 0.5 and got["source"] == "metrics"
+    assert got["rate"] == 5.0 and got["eta_s"] == pytest.approx(100.0)
+
+    p = G.Paths(tmp_path / "state")
+    p.queue.mkdir(parents=True)
+    (p.queue / "notes.jsonl").write_bytes(b'{"project": "t", "agent": "a", "text": "torn')
+    G.note(p, "a", "fresh note", project="t")
+    rows = config.read_jsonl(p.queue / "notes.jsonl")
+    assert len(rows) == 1 and rows[0]["text"] == "fresh note"
+
+
 def test_notes_and_argument_checks(q):
     assert cli(q, "note", "--agent", "budget", "linger test: lg_r8 next").returncode == 0
     assert cli(q, "note", "--agent", "budget", "lg_r8 running").returncode == 0

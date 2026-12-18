@@ -2125,8 +2125,7 @@ def note(p: Paths, agent: str, text: str, project: str | None = None) -> None:
         p.notes.mkdir(parents=True, exist_ok=True)
         row = {"project": project, "agent": agent, "text": text, "time": time.time()}
         write_json(p.notes / f"{slug(agent)}@{project}.json", row)
-        with open(p.queue / "notes.jsonl", "a") as f:
-            f.write(json.dumps(row) + "\n")
+        config.append_jsonl(p.queue / "notes.jsonl", row)
 
 
 def notes(p: Paths) -> list[dict]:
@@ -2151,10 +2150,9 @@ def progress(card: dict, now: float | None = None) -> dict:
     if pf and Path(pf).exists():
         rows = []
         for line in _tail_lines(Path(pf)):
-            with contextlib.suppress(json.JSONDecodeError):  # a line still being written
-                row = json.loads(line)
-                if isinstance(row, dict) and isinstance(row.get("step"), int | float):
-                    rows.append(row)
+            row = config.parse_jsonl_line(line)
+            if row is not None and isinstance(row.get("step"), int | float):
+                rows.append(row)
         if rows:
             step = max(r["step"] for r in rows)
             rate = next((r["steps_per_s"] for r in reversed(rows) if r.get("steps_per_s")), None)

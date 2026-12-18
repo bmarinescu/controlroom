@@ -770,8 +770,7 @@ class Alerts:
     def _rows(self) -> list[dict]:
         stamp = B.file_stamp(self.log)
         if stamp != self.read[0]:
-            rows = [] if stamp is None else [json.loads(ln) for ln in
-                                             self.log.read_text().splitlines() if ln.strip()]
+            rows = [] if stamp is None else config.read_jsonl(self.log)
             self.read = (stamp, rows)
         return self.read[1]
 
@@ -939,8 +938,7 @@ class Alerts:
         raised = []
         for a in new:
             a["time"] = now
-            with open(self.log, "a") as f:
-                f.write(json.dumps(a) + "\n")
+            config.append_jsonl(self.log, a)
             if a["kind"] in hidden:
                 continue
             raised.append(a)

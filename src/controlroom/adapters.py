@@ -16,7 +16,6 @@ Standard library only: the system python and the tests' venv both run it."""
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import subprocess
@@ -179,9 +178,8 @@ def notify(title: str, body: str, urgent: bool, out) -> None:
         if program is None:  # a scratch state with no recorder: kept, never shown
             path = config.state_dir() / "notify.log"
             path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, "a") as f:
-                f.write(json.dumps({"time": time.time(), "title": title, "body": body,
-                                    "urgency": level}) + "\n")
+            config.append_jsonl(path, {"time": time.time(), "title": title, "body": body,
+                                       "urgency": level})
             return
         subprocess.run([program, f"--app-name={cfg['app_name']}", "-u", level, title, body],
                        stdin=subprocess.DEVNULL, capture_output=True, check=True,

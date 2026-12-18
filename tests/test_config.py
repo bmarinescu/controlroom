@@ -84,3 +84,41 @@ def test_the_kinds_have_no_window_and_a_card_is_a_plain_gpu_kind(write):
     assert "window" not in rows and not {"exclusive", "window"} & set(rows["card"])
     assert (rows["card"]["gpu"], rows["card"]["vram"]) == (True, 7000)
     assert (rows["render"]["gpu"], rows["render"]["vram"]) == (True, 3900)
+
+
+def test_jsonl_helpers_survive_damage_and_start_fresh_lines(tmp_path):
+    path = tmp_path / "rows.jsonl"
+    assert config.read_jsonl(path) == []
+
+    path.write_bytes(
+        b'{"id": "a"}\n'
+        + b"\0" * 317 + b"\n"
+        + b"\0" * 317 + b'{"id": "after_nul"}\n'
+        + b'{"id": "before_nul"}' + b"\0" * 40 + b"\n"
+        + b'{"id": "torn\n'
+        + b"\xff\xfe not json\n"
+        + b"123\nnull\ntrue\n\"str\"\n[1, 2]\n"
+        + b"\n   \t\n"
+        + b"\0" * 317
+    )
+    assert [r["id"] for r in config.read_jsonl(path)] == ["a", "after_nul", "before_nul"]
+
+    # Appending after a torn last line (no newline) or NUL tail starts on a fresh line so the
+    # damaged tail cannot swallow the next good row.
+    torn = tmp_path / "torn.jsonl"
+    torn.write_bytes(b'{"id": "ok1"}\n{"id": "half')
+    config.append_jsonl(torn, {"id": "ok2"})
+    assert [r["id"] for r in config.read_jsonl(torn)] == ["ok1", "ok2"]
+
+    nul_tail = tmp_path / "nul_tail.jsonl"
+    nul_tail.write_bytes(b'{"id": "ok1"}\n' + b"\0" * 100)
+    config.append_jsonl(nul_tail, {"id": "ok2"})
+    assert nul_tail.read_bytes().endswith(b'\n{"id": "ok2"}\n')
+    assert [r["id"] for r in config.read_jsonl(nul_tail)] == ["ok1", "ok2"]
+
+    fresh = tmp_path / "fresh.jsonl"
+    config.append_jsonl(fresh)
+    assert not fresh.exists()
+    config.append_jsonl(fresh, {"id": "first"})
+    config.append_jsonl(fresh, {"id": "second"})
+    assert fresh.read_text() == '{"id": "first"}\n{"id": "second"}\n'
