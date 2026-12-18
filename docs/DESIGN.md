@@ -1,9 +1,13 @@
 # controlroom: design of record
 
-One workstation, many agent-driven projects. `controlroom` is the single front door for heavy work
-on it: a persistent GPU job queue, a resource broker (RAM, swap, CPU, VRAM, class slots) and a
-local web page that shows and steers both. This file records the architecture, design choices and
-state contract.
+How do several coding agents decide what can safely start on one workstation? The queue
+picks the next long GPU job fairly. The broker decides whether that job, a build or a
+render fits alongside the work already running. A local page reads the same state and
+explains each wait.
+
+Start with [GPU accounting](#5-gpu-accounting), [project fairness](#7-projects-and-fairness)
+or [sharing idle resources](#bounded-overbooking). For commands see the
+[agent quickstart](AGENTS_QUICKSTART.md) and [reference](REFERENCE.md).
 
 ## 1. Layout
 
@@ -99,7 +103,7 @@ admitted with 0 declared VRAM beside other GPU jobs. Any job that takes VRAM it 
 measured and counted all the same (section 5).
 
 Any job may pass `--vram-mib N` (N > 0 makes it a GPU job), `--gpu` (then a VRAM need above 0 is
-required: refused otherwise, exit 64), `--nice N`.
+required: refused otherwise, exit 64), `--nice N`, `--no-standby` (normal admission and no CPU overbooking alongside the run).
 
 ## 5. GPU accounting
 
@@ -204,6 +208,67 @@ threads while the GPU or its slot holds it back, none on the GPU when only other
 
 **A project on hold** starts nothing new: its cards are passed over and its `run` waiters wait,
 each with "project P is on hold (by X: note)". What already runs is left alone.
+
+### Bounded overbooking
+
+A build that reserved 12 GiB but currently holds 1 GiB may need the rest later. Count
+the whole promise in status and in the normal admission check. Let ordinary CPU jobs
+use some slack only when both the live readings and past runs allow it. Never lend a
+GPU job's reservation, a queued card's, a game’s, or an unscoped reservation. A new
+job cannot lend at launch, and a borrower cannot lend while on standby.
+
+**Threads.** With one-minute load below 60% of the configured budget, permit up to
+`overbook_pct` extra percent (default and maximum 50%). Rounded-up load plus cold
+threads and starts in this pass must still fit the budget. A cold job is less than
+60 seconds old or not positively measured as ordinary work. When load rises, the
+extra seats disappear; the kernel time-slices work already running.
+
+**RAM.** The line is still decided under one lock, with GPU and class checks unchanged.
+Several loans can coexist. Both thread and RAM lending require a recent guard heartbeat,
+working slice limits and healthy pressure readings. No new loans during Make room, a
+freeze, or a stop. A `run --no-standby` job gets the configured base budget, not the
+machine's hardware thread count. It neither borrows nor permits overbooking beside it.
+
+1. Take the smaller of MemAvailable above the floor and room to the slice's actual
+   MemoryHigh, counting anonymous, shared and kernel memory. Charge normal jobs their
+   remaining need and possible swap-ins. Missing measurements cost the full target.
+   Lend at most `overbook_pct` percent of the warm unused promises after protecting
+   forecasts. Cap lending at free swap minus 1 GiB, never add swap to available RAM.
+2. Require each request to fit individually with 512 MiB to spare. Charge the whole
+   cohort its provisional MemoryHighs plus **512 MiB per job**, including scopes still
+   starting. Aim for 2 GiB, or more when strictly backed or required by a forecast.
+   Require at least 1 GiB, at most half the declaration, and forecast demand at most
+   80% of that high. Apply the throttle from exec. Do not lower the hard limit.
+3. At 46 GiB available, a 10 GiB floor, 36.5 GiB of idle eligible promises and enough
+   slice room and swap, the shared budget is 36 − 36.5 + 18.25 = 17.75 GiB. If CPU
+   and slots also fit, seven 8 GiB requests can each start at 2 GiB plus 512 MiB
+   cushion (17.5 total), not an eighth.
+4. Every guard tick, recompute the budget and reserve another interval of observed
+   headroom loss. Park jobs at 85% of the throttle or stalling. Below 256 MiB spare
+   per active borrower, park enough of the newest first. On pressure or lost slice
+   readings, park all. One systemd call covers the wave. Frozen pages stay charged.
+5. After five stable seconds, restore one eligible borrower, oldest first. Below 65%
+   of its throttle a job can resume capped once its launch margin returns. A growing
+   job needs strict backing before promotion. Set MemoryHigh before thawing. The lease
+   records the throttle and who froze it so guard restarts can recover.
+
+[Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) defines MemoryHigh
+as reclaim throttling, not a hard cap. Freezing takes time and does not free resident
+pages. No sampling rule can guarantee against simultaneous bursts. Keep the floor, hard
+limits and independent emergency guard.
+
+### Learning from completed work
+
+Look at the most recent 200 history rows. Match project, kind and job name, and take
+up to eight measured successes in the past 30 days per metric. Skip jobs started on
+standby: a throttle could hide their demand. With fewer than three samples, use live
+checks alone. These estimates can withhold credit but never increase it.
+
+- Reserve the largest measured scope peak plus 25%. A recent memory failure protects
+  at least the full request until expiry or eight newer successes.
+- Sample one-minute machine load every ten seconds after warm-up. Use the 75th
+  percentile of recent run maxima as a lower bound on load for lending. This measures
+  how busy the machine was, not CPU time attributable to a job.
 
 ## 8. Pauses and holds
 

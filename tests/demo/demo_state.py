@@ -241,7 +241,7 @@ def state(now: float) -> dict:
         "notify": True, "history": history,
         "settings": {"floor_gib": 10.0, "soft_gib": 8.0, "hard_gib": 6.0, "slice_high_gib": 48.0,
                      "slice_max_gib": 52.0, "slice_swap_gib": 24.0, "slice_cpu_weight": 50,
-                     "cpu_budget": 30, "vram_headroom_mib": 500, "room_target_gib": 16.0,
+                     "cpu_budget": 30, "overbook_pct": 50, "vram_headroom_mib": 500, "room_target_gib": 16.0,
                      "room_hours": 6.0, "gpu_max_jobs": 2},
         "kinds": {},
         "classes": {"suite": {"slots": 1}, "small": {"slots": 2}, "editor": {"slots": 1}},

@@ -1,9 +1,13 @@
 # controlroom reference
 
-Every command, option, rule, file and number, as the code has them. Read
-`docs/AGENTS_QUICKSTART.md` first; `docs/DESIGN.md` says why. `<state>` is the state directory
-(section 10); MiB and GiB are binary. `ID` is a card's id or its number (its leading digits: `118`
-names `00118-trainer-run1`); `LEASE` is a broker lease's id (`000412-pytest`).
+Use [the command list](#2-commands) to start work, [admission](#5-admission-how-the-broker-decides)
+to interpret a wait, and [the guard](#63-the-guard) to understand a standby pause. For a first
+run, start with the [agent quickstart](AGENTS_QUICKSTART.md). [Design](DESIGN.md) explains
+the trade-offs.
+
+`<state>` is the state directory (section 10). MiB and GiB are binary. `ID` is a card's
+ID or its number (`118` names `00118-trainer-run1`); `LEASE` is a broker lease ID
+(`000412-pytest`).
 
 ## 1. Overview
 
@@ -101,11 +105,12 @@ On stderr: `[broker] NAME: waiting N s: WHY` (at the start, on each change, ever
 |---|---|
 | `--kind K` | default `script` (section 4); `card` is refused |
 | `--name N`, `--project P`, `--agent A`, `--note T` | the name (default the command's file name; `lease`: `reservation`); whose it is; a note for the page |
-| `--ram-gib N`, `--max-gib N`, `--swap-gib N` | the need (`MemoryHigh`), the limit (`MemoryMax`), the swap allowance; with `--ram-gib` the last two default to 1.5 x and 0.5 x the need, else to the kind's |
+| `--ram-gib N`, `--max-gib N`, `--swap-gib N` | the need (normally `MemoryHigh`), the limit (`MemoryMax`), the swap allowance; with `--ram-gib` the last two default to 1.5 x and 0.5 x the need, else to the kind's |
 | `--cpus N`, `--cpu-limit N` | threads promised; a hard cap of N x 100 % (`CPUQuota`) |
 | `--vram-mib N`, `--gpu` | the VRAM need (above 0 makes it a GPU job); a GPU job |
 | `--prio low\|normal\|high`, `--wait-s S` | default normal; give up after S s in line (exit 75), default 1200 |
 | `--nice N` | `run` only: from the kind's nice (else 0) to 19 |
+| `--no-standby` | `run` only: wait for full admission, never pause for standby and prevent CPU overbooking alongside this job. Put it on the outermost run. Emergency actions and Make room still apply. |
 
 Refused before it waits (exit 64): nothing after `--`, a program not on `PATH`, an unknown kind,
 `--nice` out of range, a GPU job with no VRAM need or on a config with `gpu.adapter: none`, a limit
@@ -222,7 +227,17 @@ In this order; every reason that holds is listed, joined by `; `:
 | GPU | a GPU job: section 5.2 |
 | class slot | every slot of its class is held, by a running job or from outside |
 
-Swap is not an admission check: it is each job's allowance and the slice's limit (section 6.1). A
+**Overbooking** ([design](DESIGN.md#bounded-overbooking)) can admit ordinary CPU work
+beyond the RAM or thread check. A load below 60% of the budget permits bounded CPU sharing.
+Extra starts need at least 1 GiB free swap, enforced slice limits, a guard heartbeat less
+than 3 seconds old and low memory pressure (host and slice PSI some avg10 and scope full
+avg10 below 1%). Several jobs can borrow unused RAM reservations. Each costs its temporary
+MemoryHigh plus a 512 MiB margin even before its scope appears. The terminal and page say
+“RAM standby”. `broker status --json` shows `standby_mib` and, with enough matching
+successes, a `forecast` of protected RAM in MiB and expected machine load. The broker
+learns from the same project, kind and name. Estimates can reduce lending, never raise it.
+
+For normal admission swap is a limit, not extra RAM (section 6.1). A
 waiter that lacks RAM holds back every later waiter (RAM is everyone's: a big job is never starved
 by small ones); one that lacks CPU, the later ones that declare threads; one that lacks the GPU,
 the later GPU waiters (`behind NAME, which waits for ...`). A waiter keeps a place only for what
@@ -288,7 +303,7 @@ A card's own reasons, before the broker's, are in section 7.2.
 A scoped job runs in `<unit_prefix>-LEASE.scope`, described `NAME (limit X GiB)` (what a
 desktop's out-of-memory alert may show), through `systemd-run --user --scope`, which execs the
 command in place: pid, process group, session, descriptors, environment and directory stay the
-caller's. `MemoryHigh` is the need: past it the kernel reclaims and pushes the job to swap, and it
+caller's. `MemoryHigh` is the need (less on standby): past it the kernel reclaims and pushes the job to swap, and it
 runs on, slower. `MemoryMax` is the limit: the kernel kills the whole scope there
 (`OOMPolicy=kill`). `MemorySwapMax` is the allowance; 0 is refused, as past its need a job with
 none hangs instead of ending. `CPUWeight` is 25, 100 or 200 by prio; `CPUQuota` comes from
@@ -307,7 +322,7 @@ cannot resume is left running, with a warning every 10 min, and the kernel kills
 unless its limit is raised. A kernel kill (`oom`, from the scope's result) means the job hit its
 own limit, and the machine is fine.
 
-`broker limit LEASE` (the page's Limits...) sets `MemoryHigh`, `MemoryMax`, `MemorySwapMax` and
+On standby, wait for promotion before changing limits. `broker limit LEASE` (the page's Limits...) sets `MemoryHigh`, `MemoryMax`, `MemorySwapMax` and
 `CPUQuota` live (`--cpu-limit 0` lifts the cap); a card keeps them for its next attempt. It is
 refused without `--yes` (the page's second click) when they would hurt the job at once: a lower
 limit it already holds 97 % of, a lower need under what it holds in RAM and swap, a lower
@@ -322,14 +337,24 @@ started on demand by `run`, `lease`, `room on`, a card's start, `up`, and any st
 or page look that finds something to guard and no guard: a lease, room, a shed card, a pause with
 a live owner. It exits after 60 s with nothing to guard (`CONTROLROOM_GUARD_IDLE_S`). Each second
 it ends dead leases and lifts pauses whose owner went, requeues shed cards that have stopped, ends
-room at its time, stops jobs at their limit, then judges memory, one action per 3 s at most:
+room at its time, checks standby, stops jobs at their limit and judges emergency memory.
+
+**Standby** is separate from the emergency timer. The guard parks borrowers nearing 85%
+of their temporary high (private plus swap), the newest borrowers first on lost backing,
+or all borrowers on pressure. It counts frozen pages and swap and acts on the whole wave
+in one tick. It restores one eligible job at a time, oldest first, after 5 s of stable
+readings. Below 65% a job can resume capped with its margin restored. Otherwise the full
+need must fit. This pause (`frozen_by: standby`) never ages into a stop. The guard will
+not override a user or Make room freeze.
+
+**Emergency ladder**, one action per 3 s at most:
 
 | MemAvailable | action |
 |---|---|
-| any, a job it froze 30 min ago | thawed if MemAvailable is at least `soft_gib`, else stopped (`shed`) |
+| any, a job frozen for emergency pressure 30 min ago | thawed if MemAvailable is at least `soft_gib`, else stopped (`shed`) |
 | room on, below `room_target_gib` | stops the largest job room froze, never a card (`room`) |
 | below `hard_gib` | stops the first victim (`shed`); a shed card is requeued once stopped. Nothing to stop: names the largest holders outside the broker (an alert every 10 min) |
-| below `soft_gib` | freezes the first victim that is not frozen and not a card |
+| below `soft_gib` | freezes the first unfrozen victim that is neither a card nor on standby |
 | at or above `floor_gib` | thaws one job it froze, every 5 s, the last victim first |
 
 **Victims**, first to last: lowest prio, jobs before cards, furthest past their need, newest.
@@ -623,7 +648,7 @@ the prefix; units also inherit the broker's timings and `PATH`.
                     and the guard's warnings; cut to 200 rows past 1 MiB), room.json (Make
                     room's state and steps), requeue.json (cards shed this boot), guard.log,
                     gpu_reading.json (the latest GPU reading, shared), .lock, .gpu.lock,
-                    .ticket, .guard.lock, .guard.spawned
+                    .ticket, .guard.lock, .guard.spawned, .standby-v2 (guard heartbeat)
   locks/            gpu.lock, CLASS.N.lock
   room/             token (0600), page.log, alerts.jsonl, alerts_seen.json, alerts_state.json,
                     .alerts.lock
@@ -641,7 +666,8 @@ The broker's, kept in `<state>/broker/settings.json` once changed:
 | `slice_max_gib` | 52 | 8 to 64 | the slice's `MemoryMax`; also caps one job's need |
 | `slice_swap_gib` | 24 | 1 to 128 | the slice's `MemorySwapMax` |
 | `slice_cpu_weight` | 50 | 10 to 1000 | the slice's `CPUWeight`, against the desktop's 100 |
-| `cpu_budget` | 30 | 4 to 96 | declared threads admitted at once |
+| `cpu_budget` | 30 | 4 to 96 | base thread budget |
+| `overbook_pct` | 50 | 0 to 50 | extra threads as a percentage of the budget; maximum share of warm unused RAM promises to lend. Zero stops new loans. |
 | `vram_headroom_mib` | 500 | 0 to 4096 | kept free beside a GPU job's need, of the memory programs can have (the reading's total leaves out the driver's own) |
 | `room_target_gib` | 16 | 6 to 48, at least `floor_gib` | the MemAvailable Make room works for |
 | `room_hours` | 6 | 0.25 to 24 | room ends by itself after this |
@@ -674,7 +700,10 @@ on writing every field the old code reads until those processes are gone (a rebo
    `systemctl --user list-units 'controlroom-*'` (a new guard, a new page), the page itself.
 5. A `broker run` that was already waiting keeps the old rules until it starts. If a rule it waits
    on is gone, end its lease (`broker end LEASE`): its caller gets exit 75 and calls again.
-6. Undo: `git -C CHECKOUT reset --hard COMMIT_BEFORE`, then step 3 again.
+6. Before rollback, stop new lending with `controlroom settings --overbook-pct 0` and
+   leave the guard running until `broker status --json` shows no active `standby_mib`.
+   An older guard cannot promote or thaw standby jobs. Restore the previous release
+   using your normal deployment procedure, then repeat step 3.
 
 ## 14. Troubleshooting
 

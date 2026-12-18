@@ -1,11 +1,11 @@
 # controlroom for agents: the short version
 
-One shared Linux workstation, many projects and agents. Every heavy job goes through
-`controlroom`, so jobs wait for room instead of crashing each other or the machine. The default
-kinds and limits assume roughly a 64 GB RAM / 24-thread / 10 GB GPU workstation; adjust them for
-your hardware with `controlroom settings` (RAM/CPU/VRAM floors and budgets) and
-`~/.config/controlroom/config.json` (`kinds`, `classes`, `gpu.adapter`). Fuller text:
-`docs/REFERENCE.md`.
+Use `controlroom run` for a build or test whose result you need now. Use `submit` for long
+GPU work that should survive your session. Both share the machine with other projects.
+If a job waits, `controlroom status` tells you why. Leave the job in line.
+
+Defaults below assume about 64 GiB of RAM, 24 CPU threads and a 10 GiB GPU. Run
+`controlroom kinds` to see the actual sizes on this host. [Full reference](REFERENCE.md).
 
 ## What counts as heavy
 
@@ -20,7 +20,7 @@ You never check free memory, take a lock file, or call `nice` yourself: the kind
 ## The commands
 
 ```
-controlroom run --kind KIND [--name N] [--ram-gib G] [--cpus C] [--vram-mib M] [--wait-s S] -- CMD...
+controlroom run --kind KIND [--name N] [--ram-gib G] [--cpus C] [--vram-mib M] [--no-standby] [--wait-s S] -- CMD...
 ```
 Waits in line until the job fits (RAM, CPU, VRAM, its class's slot), then runs CMD under kernel
 limits (memory, swap, CPU) and exits with CMD's exit code. The reason it waits is printed on
@@ -46,6 +46,23 @@ controlroom lease --kind render --name N --ttl-min T   reserve room ahead of a s
 
 The project is your working directory's (`~/Projects/<name>/...`); `--project P` or
 `$CONTROLROOM_PROJECT` overrides it. `--agent` (or `$CONTROLROOM_AGENT`) is your role's name.
+
+## Timing tests and RAM standby
+
+Keep declaring the full need. Reuse a descriptive `--name` for repeated work so the broker
+can learn its RAM peaks and machine load. On a quiet machine several CPU jobs may borrow
+unused reservations. **RAM standby** means a job is running with a lower memory throttle.
+Under pressure the guard can park it, then resume the same process. Don't retry a paused job.
+
+**Does a test use wall-clock deadlines?** Protect the outermost run:
+
+```sh
+controlroom run --no-standby --kind suite --name latency -- pytest tests/latency
+```
+
+It waits for normal admission and prevents CPU overbooking while it runs. It doesn't get
+exclusive cores or immunity from emergency memory actions or Make room. A nested run
+inherits its parent's limits; it cannot escape standby.
 
 ## Kinds (`run --kind`)
 

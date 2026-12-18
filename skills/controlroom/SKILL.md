@@ -3,8 +3,8 @@ name: controlroom
 description: >
   Use before running test suites, builds, compiles, training, inference, renders,
   asset bakes, or any heavy CPU/RAM/GPU job on a Linux workstation where
-  controlroom is installed; when a command waits in line or exits 75; or when
-  asked what is running or queued on the machine.
+  controlroom is installed. Also use for timing-sensitive tests, RAM standby
+  pauses, broker wait messages, exit 75, and questions about queued work.
 ---
 
 # controlroom
@@ -42,6 +42,15 @@ directly. Everything heavier goes through `controlroom`:
   (default `1200`). Passing `--ram-gib` sets `--max-gib` to 1.5x and `--swap-gib`
   to 0.5x unless overridden. Inside a brokered job (`$BROKER_LEASE` set), a
   nested `run` execs directly.
+
+  Keep `--name` stable across repeated runs: the broker learns their peaks.
+  Use `--no-standby` on the **outermost** run for timing tests, network
+  timeouts or benchmarks. That job waits for normal admission instead of
+  borrowing RAM, and prevents CPU overbooking alongside it. It does not get
+  exclusive cores. Example:
+  ```sh
+  controlroom run --kind suite --name latency --no-standby -- pytest tests/latency
+  ```
 
 - **`controlroom submit`** — long GPU jobs (training, long evals) that wait
   their fair turn on disk, one queued job at a time on the local GPU. The queue
@@ -105,6 +114,10 @@ controlroom queue status    # full GPU queue view
 controlroom broker status   # full RAM/CPU/VRAM/slots view
 controlroom note --agent YOU "one-line progress note"
 ```
+
+**RAM standby** means a job has already started with a lower memory throttle.
+If the guard parks it, let it resume in place. Don't submit a second copy.
+Wall-clock deadlines outside the process keep running while it is frozen.
 
 When `run` waits, `[broker] NAME: waiting N s: WHY` prints the exact reason:
 - `RAM: needs ...` / `CPU: ...` / `VRAM: needs ...` — wait for running jobs to finish.

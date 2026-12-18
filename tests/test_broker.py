@@ -965,6 +965,462 @@ def test_a_card_that_cannot_resume_is_frozen_and_listed(fake, p):
     assert B.read_lease(p, c["id"])["stop"] is None  # a card is never stopped for room
 
 
+# --- overbooking ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def quiet(q, p, used, monkeypatch):
+    """45 GiB available, load 8. A 30 GiB job holds 2; 7 GiB unpromised above the floor."""
+    meminfo(q, 45)
+    monkeypatch.setattr(B, "_guard_ready", lambda *args: True)
+    monkeypatch.setattr(B, "_slice_room", lambda st: 46 * GIB)
+    monkeypatch.setattr(os, "getloadavg", lambda: (8, 8, 8))
+    old = lease(p, "first", ram_gib=30, cpus=30, started=time.time() - 90)
+    used[old["scope"]] = holds(2)
+    return old
+
+
+@pytest.fixture
+def crowded(q, p, used, monkeypatch):
+    """46 GiB available, 36.5 GiB promised. Four 10-ish GiB jobs use a GiB each."""
+    meminfo(q, 46)
+    monkeypatch.setattr(B, "_guard_ready", lambda *args: True)
+    monkeypatch.setattr(B, "_slice_room", lambda st: 44 * GIB)
+    monkeypatch.setattr(os, "getloadavg", lambda: (8, 8, 8))
+    donors = [lease(p, f"warm{i}", ram_gib=10.125, cpus=1, started=time.time() - 90)
+              for i in range(4)]
+    for c in donors:
+        used[c["scope"]] = holds(1)
+    return donors
+
+
+def test_standby_cohort_charges_unseen_scopes_and_every_start_once(fake, p, crowded):
+    queued = [lease(p, f"next{i}", state="waiting", ram_gib=8, cpus=1) for i in range(8)]
+    why, _, highs = B._review(p, None, None)
+    # 36 - 36.5 + 18.25 = 17.75 GiB for seven 2 GiB highs + seven 512 MiB margins.
+    assert highs == {c["id"]: 2 * GIB for c in queued[:7]}
+    assert "RAM:" in why[queued[-1]["id"]]
+    for c in queued[:7]:
+        held, _ = B.wait_for_room(p, c, 0, print)
+        assert held["standby_mib"] == 2 * GIB
+    assert "RAM:" in reasons(p)[queued[-1]["id"]]
+    assert B.panel(p, [], {"error": "none"})["memory"]["promised"] == int(92.5 * GIB)
+
+
+def test_standby_surge_parks_newest_in_one_tick_then_resumes_oldest(
+        fake, p, q, crowded, used, monkeypatch):
+    jobs = []
+    for i in range(6):
+        c = lease(p, f"new{i}", state="waiting", ram_gib=8, cpus=1)
+        held, _ = B.wait_for_room(p, c, 0, print)
+        jobs.append(held)
+        used[held["scope"]] = holds(1)
+        meminfo(q, 45 - i)
+    memo = {}
+    meminfo(q, 34)  # 1.75 GiB short at the running margin; park two, not the whole cohort
+    B.guard_tick(p, memo)
+    assert calls(q) == ["--user freeze " + " ".join(j["scope"] for j in jobs[:3:-1])]
+    assert [B.read_lease(p, c["id"])["frozen_by"] for c in jobs] == [None] * 4 + ["standby"] * 2
+    B.guard_tick(p, memo)
+    assert len(calls(q)) == 1
+    # Another sharp fall. Frozen jobs still hold their GiB each. No timer or cooldown
+    # between waves, and no freeze for any of the four lenders.
+    meminfo(q, 24)
+    B.guard_tick(p, memo)
+    assert calls(q)[1:] == ["--user freeze " + " ".join(j["scope"] for j in jobs[3::-1])]
+    assert all(B.read_lease(p, c["id"])["frozen_by"] == "standby" for c in jobs)
+    assert all(not B.read_lease(p, c["id"])["frozen_by"] for c in crowded)
+    meminfo(q, 40)
+    memo = {}  # restart after the surge
+    for i in range(len(jobs)):
+        recover(p, memo, monkeypatch)
+        assert [x for x in calls(q) if " thaw " in x] == [
+            f"--user thaw {j['scope']}" for j in jobs[:i + 1]]
+    assert all(B.read_lease(p, c["id"])["standby_mib"] == 2 * GIB for c in jobs)
+
+
+def test_standby_shared_budget_respects_history_and_protected_jobs(fake, p, crowded):
+    first = lease(p, "small", state="waiting", ram_gib=8, cpus=1)
+    B.wait_for_room(p, first, 0, print)
+    now = time.time()
+    for _ in range(3):
+        B._record(p, {"project": "t", "name": "growing", "kind": "script",
+                      "started": now - 100, "ended": now - 5, "how": "done",
+                      "peak_mib": 6 * GIB, "scoped": True})
+    for fields in ({"no_standby": True}, {"gpu": True}, {"card": "00001-t-a"},
+                   {"scoped": False}, {"name": "growing"}):
+        c = lease(p, "small", state="waiting", ram_gib=8, cpus=1)
+        with B.locked(p):
+            B.update(p, c["id"], **fields)
+        assert "RAM:" in reasons(p)[c["id"]]
+        with B.locked(p):
+            B.finish(p, B.read_lease(p, c["id"]), "cancelled", None)
+    game = lease(p, "game", state="waiting", kind="game", ram_gib=8, cpus=1)
+    with B.locked(p):
+        B.update(p, game["id"], prio=B.USER)
+    why, _, highs = B._review(p, None, None)
+    assert why[game["id"]] is None and game["id"] not in highs
+
+
+def test_standby_partial_freeze_is_recorded_and_retried(p, crowded, used, monkeypatch):
+    jobs = [lease(p, f"loan{i}", standby_mib=2 * GIB) for i in range(3)]
+    for c in jobs:
+        used[c["scope"]] = holds(1)
+    monkeypatch.setattr(B, "_slice_room", lambda st: None)
+    attempts = []
+
+    def interrupted(*args):
+        attempts.append(args)
+        if len(attempts) == 1:
+            used[jobs[2]["scope"]]["frozen"] = True
+            raise B.Failed("one freeze failed")
+
+    monkeypatch.setattr(B, "systemctl", interrupted)
+    memo = {}
+    with pytest.raises(B.Failed, match="one freeze failed"):
+        B._standby_step(p, memo)
+    assert B.read_lease(p, jobs[2]["id"])["frozen_by"] == "standby"
+    B._standby_step(p, memo)
+    assert attempts == [("freeze", *(c["scope"] for c in reversed(jobs))),
+                        ("freeze", jobs[1]["scope"], jobs[0]["scope"])]
+    assert all(B.read_lease(p, c["id"])["frozen_by"] == "standby" for c in jobs)
+
+
+def test_real_standby_cohort_freezes_and_promotes_in_place(q, p, monkeypatch):
+    B.ensure_slice(p)
+    jobs = [lease(p, f"cohort{i}", ram_gib=4, standby_mib=GIB) for i in range(3)]
+    children = [subprocess.Popen(B.scope_argv(c, job_cmd(q, c["name"]))) for c in jobs]
+    try:
+        for c in jobs:
+            wait_for((q / f"ids_{c['name']}").exists)
+        monkeypatch.setattr(B, "_slice_room", lambda st: None)
+        B._standby_step(p, {})
+        wait_for(lambda: all(B.scope_usage(c)["frozen"] for c in jobs))
+        monkeypatch.setattr(B, "_slice_room", lambda st: 46 * GIB)
+        memo = {}
+        for i, c in enumerate(jobs):
+            recover(p, memo, monkeypatch)
+            assert not B.scope_usage(c)["frozen"]
+            assert all(B.scope_usage(j)["frozen"] for j in jobs[i + 1:])
+            assert int((A.scope_dir(c["scope"]) / "memory.high").read_text()) == 4 * 2**30
+    finally:
+        for c in jobs:
+            if (B.scope_usage(c) or {}).get("frozen"):
+                B.systemctl("thaw", c["scope"])
+            (q / f"go_{c['name']}").touch()
+        assert [child.wait(TIMEOUT) for child in children] == [0, 0, 0]
+
+
+def test_overbook_charges_every_start_and_counts_standby_in_full(fake, p, q, used, quiet):
+    first = lease(p, "extra", state="waiting", ram_gib=16, cpus=12)
+    last = lease(p, "last", state="waiting", ram_gib=1, cpus=4)
+    why = reasons(p)
+    assert why[first["id"]] is None
+    assert "RAM:" in why[last["id"]] and "CPU:" in why[last["id"]]
+    held, _ = B.wait_for_room(p, first, 0, print)
+    assert held["standby_mib"] == int(6.5 * GIB)
+    argv = B.scope_argv(held, ["true"])
+    assert "MemoryHigh=6656M" in argv and "MemoryMax=24576M" in argv
+    assert "RAM:" in reasons(p)[last["id"]]
+    with pytest.raises(B.Refused, match="standby"):
+        B.set_limits(p, held["id"], ram_mib=18 * GIB)
+    panel = B.panel(p, [], {"error": "none"})
+    assert panel["memory"]["promised"] == 44 * GIB and panel["cpu"]["promised"] == 42
+    assert "RAM standby" in B.format_status(panel)
+    assert "overbooked" in B.format_status(panel)
+    from controlroom import room
+    displayed = room._running({"running": []}, panel)
+    assert "RAM standby" in next(j["note"] for j in displayed if j["id"] == held["id"])
+
+
+def test_no_standby_waits_for_full_ram_before_start(fake, q, p, quiet):
+    """Same quiet machine as the standby test; the protected gate must wait instead."""
+    with B.locked(p):
+        B.update(p, quiet["id"], cpus=1)  # isolate the RAM wait from CPU protection
+    args = ["run", "--kind", "build", "--no-standby", "--ram-gib", "16",
+            "--name", "gate", "--", *job_cmd(q, "gate")]
+    proc = start(*args)
+    wait_for(lambda: any(c["name"] == "gate" and c["why"] for c in B.read_leases(p)))
+    gate = next(c for c in B.read_leases(p) if c["name"] == "gate")
+    assert gate["no_standby"] and gate["state"] == "waiting"
+    assert "RAM:" in reasons(p)[gate["id"]]  # would otherwise fit on standby
+    assert not (q / "ids_gate").exists()
+    meminfo(q, 58)
+    wait_for((q / "ids_gate").exists)
+    running = B.read_lease(p, gate["id"])
+    assert running["no_standby"] and not running.get("standby_mib")
+    assert "MemoryHigh=16384M" in (q / "scopes.txt").read_text()
+    (q / "go_gate").touch()
+    assert proc.wait(TIMEOUT) == 0
+
+
+def test_no_standby_reserves_base_cpu_budget_both_ways(p, quiet, monkeypatch):
+    monkeypatch.setattr(os, "cpu_count", lambda: 32)
+    gate = lease(p, "gate", state="waiting", kind="build", no_standby=True,
+                 ram_gib=1, cpus=4)
+    other = lease(p, "other", state="waiting", kind="build", ram_gib=1, cpus=2)
+    why = reasons(p)
+    assert "CPU: 30 of 30" in why[gate["id"]] and "behind gate" in why[other["id"]]
+    with B.locked(p):
+        B.update(p, quiet["id"], cpus=26)
+    why = reasons(p)
+    assert why[gate["id"]] is None and "CPU: 30 of 30" in why[other["id"]]
+    with B.locked(p):
+        B.start(p, gate["id"])
+    assert "CPU: 30 of 30" in reasons(p)[other["id"]]
+    with B.locked(p):
+        B.update(p, quiet["id"], cpus=24)
+    assert reasons(p)[other["id"]] is None
+
+
+def test_no_standby_uses_the_configured_budget_not_the_machine_thread_count(p, quiet, monkeypatch):
+    """A configured budget may be larger than the hardware thread count."""
+    monkeypatch.setattr(os, "cpu_count", lambda: 24)
+    B.set_settings(p, cpu_budget=32)
+    with B.locked(p):
+        B.update(p, quiet["id"], cpus=20)
+    gate = lease(p, "gate", state="waiting", kind="suite", no_standby=True, ram_gib=1, cpus=6)
+    other = lease(p, "other", state="waiting", kind="suite", ram_gib=1, cpus=4)
+    why = reasons(p)
+    assert why[gate["id"]] is None and why[other["id"]] is None
+    late = lease(p, "late", state="waiting", kind="suite", ram_gib=1, cpus=4)
+    assert "CPU: 30 of 32" in reasons(p)[late["id"]]  # beside a no-standby run: no overbooking
+
+
+def test_no_standby_cannot_retrofit_nested_run(p, monkeypatch):
+    outer = lease(p, "outer", standby_mib=GIB)
+    monkeypatch.setenv("BROKER_LEASE", outer["id"])
+    monkeypatch.setattr(B, "_inside", lambda lease_id: True)
+    monkeypatch.setattr(os, "execvp", lambda *args: pytest.fail("ran inside a standby scope"))
+    with pytest.raises(B.Refused, match="outer run"):
+        B._main(p, "run", ["--no-standby", "--", "true"])
+
+
+def test_overbook_learns_from_completed_runs_then_forgets_old_peaks(fake, p, quiet, monkeypatch):
+    """Same live machine throughout: only the history changes."""
+    gate = lease(p, "next", state="waiting", ram_gib=16, cpus=12)
+
+    def complete(peak_gib, load):
+        c = lease(p, "first", started=time.time() - 180, peak_mib=peak_gib * GIB)
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "getloadavg", lambda: (load, 0, 0))
+            B._load_step(p, {})
+        with B.locked(p):
+            row = B.finish(p, B.read_lease(p, c["id"]), "done", 0)
+        assert row["peak_load"] == load
+
+    for _ in range(2):
+        complete(25, 28)
+    assert reasons(p)[gate["id"]] is None  # not enough evidence yet
+    complete(25, 28)
+    why = reasons(p)[gate["id"]]
+    assert "RAM:" in why and "CPU:" in why
+    for _ in range(8):
+        complete(2, 4)
+    assert reasons(p)[gate["id"]] is None
+    assert B._forecast(p, quiet, time.time()) == (2560, 4)
+    panel = B.panel(p, [], {"error": "none"})
+    assert panel["jobs"][0]["forecast"] == {"ram_mib": 2560, "load": 4}
+    assert "from history: 2.5 GiB reserve, machine load 4.0" in B.format_status(panel)
+
+
+def test_overbook_history_is_scoped_recent_and_never_treats_standby_as_a_small_run(
+        p, quiet):
+    gate = lease(p, "next", state="waiting", ram_gib=16, cpus=0)
+    now = time.time()
+    row = {"project": "t", "name": "next", "kind": "script", "started": now - 200,
+           "ended": now - 5, "how": "done", "peak_mib": 8 * GIB, "scoped": True}
+    for change in ({"project": "other"}, {"kind": "build"},
+                   {"ended": now - 31 * 86400}, {"was_standby": True}, {"peak_mib": "bad"}):
+        for _ in range(3):
+            B._record(p, row | change)
+    assert reasons(p)[gate["id"]] is None
+    for _ in range(3):
+        B._record(p, row)
+    assert "standby: recent runs need about 10 GiB" in reasons(p)[gate["id"]]
+    # One failure is enough to protect the next run even with a small sample.
+    B._record(p, row | {"how": "oom", "name": "first"})
+    assert B._forecast(p, quiet, now)[0] >= quiet["ram_mib"]
+
+
+def test_overbook_only_warm_ordinary_work_and_only_when_quiet(p, quiet, used, monkeypatch):
+    job = lease(p, "new", state="waiting", ram_gib=16, cpus=10)
+    def blocked():
+        why = reasons(p)[job["id"]]
+        assert "RAM:" in why and "CPU:" in why
+
+    assert reasons(p)[job["id"]] is None
+    for changes in ({"started": time.time()}, {"frozen_by": "user"},
+                    {"card": "00001-t-a", "gpu": True}):
+        with B.locked(p):
+            B.update(p, quiet["id"], **changes)
+        blocked()
+        with B.locked(p):
+            B.update(p, quiet["id"], **{k: quiet[k] for k in changes})
+    used[quiet["scope"]] = holds(2, stalled=10)
+    blocked()
+    used.clear()
+    blocked()
+    used[quiet["scope"]] = holds(2)
+    for changes in ({"gpu": True}, {"scoped": False}):
+        with B.locked(p):
+            B.update(p, job["id"], **changes)
+        blocked()
+        with B.locked(p):
+            B.update(p, job["id"], **{k: job[k] for k in changes})
+    monkeypatch.setattr(os, "getloadavg", lambda: (28, 8, 8))
+    assert reasons(p)[job["id"]].startswith("CPU:")
+    monkeypatch.setattr(B, "_slice_room", lambda st: None)
+    blocked()
+    monkeypatch.setattr(B, "_slice_room", lambda st: 29 * GIB)
+    blocked()  # insufficient slice runway, despite MemAvailable
+    monkeypatch.setattr(B, "_slice_room", lambda st: 46 * GIB)
+    monkeypatch.setattr(B, "_guard_ready", lambda *args: False)
+    blocked()
+
+
+def test_overbook_respects_floor_swap_capacity_and_off_switch(fake, p, q, quiet, used):
+    job = lease(p, "new", state="waiting", ram_gib=16, cpus=0)
+    assert reasons(p)[job["id"]] is None
+    meminfo(q, 39)
+    assert "RAM:" in reasons(p)[job["id"]]  # insufficient even to start on standby
+    used[quiet["scope"]] = holds(2, swap_gib=8)
+    assert "RAM:" in reasons(p)[job["id"]]  # swap is not runway
+    meminfo(q, 45)
+    B.set_settings(p, overbook_pct=0)
+    assert "RAM:" in reasons(p)[job["id"]]
+    with pytest.raises(B.Refused, match="overbook_pct"):
+        B.set_settings(p, overbook_pct=51)
+
+
+def test_overbook_verifies_kernel_limits_and_both_pressure_readings(q, monkeypatch):
+    cg = q / TEST_SLICE
+    cg.mkdir()
+    monkeypatch.setattr(A, "manager_cgroup", lambda: q)
+    host = q / "host-pressure"
+    read = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda path: read(
+        host if path == Path("/proc/pressure/memory") else path))
+    for f in (host, cg / "memory.pressure"):
+        f.write_text("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+    (cg / "memory.high").write_text(str(48 * 2**30))
+    (cg / "memory.stat").write_text(f"anon {2**30}\nshmem {2**30}\nkernel {2**30}\nfile {2**34}\n")
+    for value in ("max", str(53 * 2**30), "bad"):
+        (cg / "memory.max").write_text(value)
+        assert B._slice_room(B.SETTINGS) is None
+    (cg / "memory.max").write_text(str(52 * 2**30))
+    assert B._slice_room(B.SETTINGS) == 45 * GIB
+    for f in (host, cg / "memory.pressure"):
+        f.write_text("some avg10=1.00\n")
+        assert B._slice_room(B.SETTINGS) is None
+        f.write_text("some avg10=0.00\n")
+
+
+def test_overbook_guard_heartbeat_expires(p, monkeypatch):
+    monkeypatch.setattr(B, "guard_running", lambda p: True)
+    p.broker.mkdir()
+    assert not B._guard_ready(p, time.time())  # old guard
+    (p.broker / ".standby").touch()
+    assert not B._guard_ready(p, time.time())  # single-borrower guard cannot protect a cohort
+    (p.broker / ".standby-v2").touch()
+    assert B._guard_ready(p, time.time())
+    assert not B._guard_ready(p, time.time() + 10)
+
+
+def recover(p, memo, monkeypatch):
+    """Five consecutive seconds of real guard decisions, without a wall-clock delay."""
+    now = time.time()
+    with monkeypatch.context() as patch:
+        for tick in range(7):
+            patch.setattr(time, "time", lambda: now + tick)
+            B._standby_step(p, memo)
+
+
+def test_overbook_surge_parks_only_borrower_and_never_ages_it_into_a_kill(
+        fake, q, p, used, quiet, monkeypatch):
+    new = lease(p, "new", state="waiting", ram_gib=16, cpus=0)
+    c, _ = B.wait_for_room(p, new, 0, print)
+    used[quiet["scope"]] = holds(30)
+    used[c["scope"]] = holds(6)
+    meminfo(q, 11)  # all 28 GiB of promised growth and 6 GiB of standby at once
+    B.guard_tick(p, {})
+    assert B.read_lease(p, c["id"])["frozen_by"] == "standby"
+    with pytest.raises(B.Refused, match="standby"):
+        B.control(p, "thaw", {"lease": c["id"]})
+    with B.locked(p):
+        B.update(p, c["id"], frozen_at=time.time() - 4000)
+    memo = {}
+    B.guard_tick(p, memo)  # also after a guard restart
+    assert not B.read_lease(p, c["id"])["stop"]
+    assert calls(q) == [f"--user freeze {c['scope']}"]
+    meminfo(q, 24)
+    B.guard_tick(p, memo)
+    assert B.read_lease(p, c["id"])["frozen_by"] == "standby"  # not one good sample
+    meminfo(q, 11)
+    B.guard_tick(p, memo)
+    assert "recovery" not in memo
+    meminfo(q, 24)
+    B.guard_tick(p, memo)
+    recover(p, memo, monkeypatch)
+    restored = B.read_lease(p, c["id"])
+    assert not restored["standby_mib"] and not restored["frozen_by"]
+    assert calls(q)[1:] == [f"--user set-property --runtime {c['scope']} MemoryHigh=16384M",
+                           f"--user thaw {c['scope']}"]
+
+
+def test_overbook_pressure_and_failed_promotion_preserve_the_pause(fake, p, q, used, quiet,
+                                                                  monkeypatch):
+    c = lease(p, "standby", ram_gib=16, standby_mib=6 * GIB)
+    used[c["scope"]] = holds(1)
+    monkeypatch.setattr(B, "_slice_room", lambda st: None)
+    B._standby_step(p, {})
+    assert B.read_lease(p, c["id"])["frozen_by"] == "standby"
+    monkeypatch.setattr(B, "_slice_room", lambda st: 45 * GIB)
+    meminfo(q, 55)
+    def refused(*args):
+        raise B.Failed("no bus")
+
+    monkeypatch.setattr(B, "systemctl", refused)
+    with pytest.raises(B.Failed, match="no bus"):
+        recover(p, {}, monkeypatch)
+    assert B.read_lease(p, c["id"])["standby_mib"] == 6 * GIB
+    assert B.read_lease(p, c["id"])["frozen_by"] == "standby"
+
+
+def test_overbook_small_job_resumes_capped_after_outside_spike(fake, p, q, used, quiet, monkeypatch):
+    c = lease(p, "standby", ram_gib=16, standby_mib=5 * GIB)
+    used[c["scope"]] = holds(1)
+    meminfo(q, 40)
+    B._standby_step(p, {})
+    assert B.read_lease(p, c["id"])["frozen_by"] == "standby"
+    meminfo(q, 44)
+    recover(p, {}, monkeypatch)
+    restored = B.read_lease(p, c["id"])
+    assert not restored["frozen_by"] and restored["standby_mib"] == 5 * GIB
+    assert calls(q) == [f"--user freeze {c['scope']}",
+                        f"--user set-property --runtime {c['scope']} MemoryHigh=5120M",
+                        f"--user thaw {c['scope']}"]
+
+
+def test_real_standby_same_process_runs_after_pressure(q, p, monkeypatch):
+    """A real scratch scope, real limits and freezer. Simulate pressure, not a memory hog."""
+    B.ensure_slice(p)
+    c = lease(p, "survivor", ram_gib=4, standby_mib=GIB)
+    child = subprocess.Popen(B.scope_argv(c, job_cmd(q, "survivor")))
+    wait_for((q / "ids_survivor").exists)
+    path = A.scope_dir(c["scope"]) / "memory.high"
+    assert int(path.read_text()) == 2**30
+    monkeypatch.setattr(B, "_slice_room", lambda st: None)
+    B._standby_step(p, {})
+    assert B.scope_usage(c)["frozen"]
+    monkeypatch.setattr(B, "_slice_room", lambda st: 46 * GIB)
+    recover(p, {}, monkeypatch)
+    assert int(path.read_text()) == 4 * 2**30 and not B.scope_usage(c)["frozen"]
+    (q / "go_survivor").touch()
+    assert child.wait(TIMEOUT) == 0
+    assert (q / "order.txt").read_text().splitlines() == ["survivor"]
+
+
 # --- the guard -----------------------------------------------------------------------------------
 
 
@@ -2473,7 +2929,7 @@ def test_real_a_frozen_card_is_thawed_and_saves_before_it_stops(q, p, how):
 def _admit(p: G.Paths, *leases: dict, gpu: dict | None = None) -> None:
     """Start waiters as wait_for_room does: review lets each start, with its class slot."""
     with B.locked(p):
-        whys, slots = B._review(p, None, gpu)
+        whys, slots, _ = B._review(p, None, gpu)
         for c in leases:
             assert whys[c["id"]] is None, whys[c["id"]]
             B.start(p, c["id"], slots.get(c["id"]))
@@ -2583,14 +3039,14 @@ def test_one_editor_is_admitted_and_a_second_waits(fake, p, q):
     e2 = lease(p, "e2", state="waiting", kind="editor", ram_gib=1, vram=None, classed=True)
     assert e1["cls"] == e2["cls"] == "editor" and config.classes()["editor"] == {"slots": 1}
     with B.locked(p):
-        whys, slots = B._review(p, None, A.gpu_reading())
+        whys, slots, _ = B._review(p, None, A.gpu_reading())
     assert whys == {e1["id"]: None, e2["id"]: "editor: 1 of 1 slots taken (by e1)"}
     assert slots == {e1["id"]: 0}
     _admit(p, e1, gpu=A.gpu_reading())
     assert reasons(p, A.gpu_reading())[e2["id"]] == "editor: 1 of 1 slots taken (by e1)"
     with B.locked(p):
         B.finish(p, B.read_lease(p, e1["id"]), "done", 0)
-        whys, slots = B._review(p, None, A.gpu_reading())
+        whys, slots, _ = B._review(p, None, A.gpu_reading())
     assert whys == {e2["id"]: None} and slots == {e2["id"]: 0}
 
 
@@ -2875,7 +3331,7 @@ def test_small_has_two_slots_and_a_third_small_job_waits(fake, p):
     a, b, c = (lease(p, n, state="waiting", kind="small", ram_gib=1, cpus=1, classed=True)
                for n in "abc")
     with B.locked(p):
-        whys, slots = B._review(p, None, None)
+        whys, slots, _ = B._review(p, None, None)
     assert whys[a["id"]] is None and whys[b["id"]] is None
     assert slots == {a["id"]: 0, b["id"]: 1}
     assert whys[c["id"]] == "small: 2 of 2 slots taken (by a, b)"
@@ -2884,7 +3340,7 @@ def test_small_has_two_slots_and_a_third_small_job_waits(fake, p):
     assert reasons(p)[c["id"]] == "small: 2 of 2 slots taken (by a, b)"
     with B.locked(p):
         B.finish(p, B.read_lease(p, a["id"]), "done", 0)
-        whys, slots = B._review(p, None, None)
+        whys, slots, _ = B._review(p, None, None)
     assert whys[c["id"]] is None and slots == {c["id"]: 0}
 
 

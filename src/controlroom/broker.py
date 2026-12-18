@@ -39,6 +39,7 @@ import argparse
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -103,7 +104,8 @@ SETTINGS = {
     "slice_max_gib": 52.0,
     "slice_swap_gib": 24.0,
     "slice_cpu_weight": 50,  # against app.slice's 100
-    "cpu_budget": 30,  # declared threads admitted at once: 24 threads x 1.25
+    "cpu_budget": 30,  # base thread budget
+    "overbook_pct": 50,  # extra threads and share of idle RAM promises; 0: strict admission
     # kept free beside a GPU job's VRAM need, of the memory programs can really have (the
     # reading's total leaves the driver's own reservation out, some 335 MiB of a 10 GiB card)
     "vram_headroom_mib": 500,
@@ -117,7 +119,7 @@ SETTING_BOUNDS = {  # the lines' lower ends: check_settings
     "floor_gib": (REAPER_GIB, 32.0), "slice_high_gib": (8.0, 64.0), "slice_max_gib": (8.0, 64.0),
     "slice_swap_gib": (1.0, 128.0), "slice_cpu_weight": (10, 1000), "cpu_budget": (4, 96),
     "vram_headroom_mib": (0, 4096), "room_target_gib": (6.0, 48.0), "room_hours": (0.25, 24.0),
-    "gpu_max_jobs": (1, 4),
+    "gpu_max_jobs": (1, 4), "overbook_pct": (0, 50),
 }
 
 
@@ -431,6 +433,187 @@ def promise_mib(lease: dict, used: dict | None) -> int:
     return max(0, lease["ram_mib"] - used["private"] - used["swap"])
 
 
+# --- elastic admission (docs/DESIGN.md, section 7) -----------------------------------------------
+
+WARM_S = 60.0  # one load-average window; starts, including those in this pass, cost full price
+GUARD_FRESH_S = 3.0
+STANDBY_RECOVERY_S = 5.0
+PRESSURE_PCT = 1.0  # memory PSI some avg10: any task waiting on reclaim
+
+
+def _forecast(p: G.Paths, c: dict, now: float) -> tuple[int, float]:
+    """Recent RAM high-water mark with margin and typical heavy machine load during this
+    workload. Zero means unknown. These estimates can withhold credit, never create it.
+    Keep the sample local to one project, name and kind; no command or env log."""
+    peaks, loads = [], []
+    pressure = False
+    for row in reversed(history(p)):
+        ended = row.get("ended")
+        if (type(ended) not in (int, float) or not now - 30 * 86400 <= ended <= now
+                or any(row.get(k) != c[k] for k in ("project", "kind", "name"))
+                or row.get("card") or not row.get("started")):
+            continue
+        if row.get("how") in ("oom", "limit", "shed", "throttled") and len(peaks) < 8:
+            # One recent pressure failure is stronger evidence than censored low peaks.
+            pressure = True
+        if row.get("how") != "done" or row.get("was_standby"):
+            continue
+        peak = row.get("peak_mib")
+        if len(peaks) < 8 and row.get("scoped") and type(peak) is int and 0 < peak < 2**31:
+            peaks.append(peak)
+        load = row.get("peak_load")
+        if len(loads) < 8 and type(load) in (float, int) and 0 <= load < 2**31:
+            loads.append(load)
+        if len(peaks) == len(loads) == 8:
+            break
+    ram = math.ceil(max(peaks) * 1.25) if len(peaks) >= 3 else 0
+    if pressure:
+        ram = max(ram, c["ram_mib"])
+    busy = sorted(loads)[math.ceil(len(loads) * 0.75) - 1] if len(loads) >= 3 else 0
+    return ram, busy
+
+
+def _ordinary(c: dict) -> bool:
+    """Only an ordinary scoped CPU run can be asked to wait mid-job."""
+    return (c["scoped"] and not c["gpu"] and not c["card"]
+            and not c.get("no_standby") and c["prio"] != USER)
+
+
+def _thread_ceiling(budget: int, promised: int, cold: int, load: float | None, pct: int) -> int:
+    """Extra seats only on a quiet machine. Count every start not yet reflected in load in
+    full (even if that double-counts some work). Never raise a single job's size limit."""
+    if not pct or load is None or not 0 <= load < budget * 0.6:
+        return budget
+    return max(budget, min(budget + budget * pct // 100,
+                           promised + budget - math.ceil(load) - cold))
+
+
+def _guard_ready(p: G.Paths, now: float) -> bool:
+    """A single-borrower guard cannot protect a cohort, even with a fresh heartbeat."""
+    try:
+        age = now - (p.broker / ".standby-v2").stat().st_mtime
+        return 0 <= age < GUARD_FRESH_S and guard_running(p)
+    except OSError:
+        return False
+
+
+def _slice_room(st: dict) -> int | None:
+    """MiB remaining to the slice's throttle, ignoring reclaimable file cache. No lending
+    under pressure or without the actual kernel backstops, even if ensure_slice was tried."""
+    cg = A.manager_cgroup() / A.slice_name()
+    try:
+        for path in (Path("/proc/pressure/memory"), cg / "memory.pressure"):
+            m = re.search(r"^some avg10=([\d.]+)", path.read_text(), re.M)
+            if not m or float(m[1]) >= PRESSURE_PCT:
+                return None
+        high = int((cg / "memory.high").read_text()) >> 20
+        limit = int((cg / "memory.max").read_text()) >> 20
+        if not 0 < high <= limit <= st["slice_max_gib"] * GIB:
+            return None
+        stat = read_kv(cg / "memory.stat")
+        return min(high, int(st["slice_high_gib"] * GIB)) - (
+            (stat["anon"] + stat["shmem"] + stat["kernel"]) >> 20)
+    except (OSError, ValueError, KeyError):  # missing controller, 'max', incomplete telemetry
+        return None
+
+
+# Reserve a separate burst margin per running borrower, not one for the entire cohort.
+STANDBY_PAD = GIB // 2
+
+
+def _growth(u: dict | None, target: int) -> int:
+    """Extra RAM from now to target. Resident pages already reduce MemAvailable; swapped
+    pages have to be able to come back, even for a frozen scope."""
+    return target if not u else max(u["swap"], target - u["private"])
+
+
+def _capacity(p: G.Paths, st: dict, mem: dict, running: list[dict], uses: dict,
+              room_mib: int, now: float) -> tuple[int, int, int, float]:
+    """Room after ordinary commitments, lendable idle RAM, cold threads and peak load.
+    Standby costs its *actual* pages here (including swap-ins); callers budget its growth
+    separately. A borrower never lends its own unused promise, even after warming up."""
+    left = min(room_mib, mem["available"] - int(st["floor_gib"] * GIB))
+    cold = idle = 0
+    expected_load = 0
+    for c in running:
+        u = uses[c["id"]]
+        if c.get("standby_mib") and _ordinary(c):
+            left -= u["swap"] if u else 0
+            cold += c["cpus"]
+            continue
+        left -= _growth(u, c["ram_mib"])
+        if (not u or not _ordinary(c) or c["stop"] or c["frozen_by"] or u["frozen"]
+                or u["stalled"] >= PRESSURE_PCT or now - c["started"] < WARM_S):
+            cold += c["cpus"]
+        else:
+            peak, busy = _forecast(p, c, now)
+            idle += min(promise_mib(c, u), max(0, c["ram_mib"] - peak))
+            expected_load = max(expected_load, busy)
+    return left, idle, cold, expected_load
+
+
+def _credit(idle: int, pct: int, mem: dict) -> int:
+    """Never use swap to grow the budget. A thin swap reserve further limits exposure."""
+    return min(idle * pct // 100, max(0, mem["swap_free"] - GIB))
+
+
+def _pending(c: dict, u: dict | None) -> int:
+    """Growth still possible under the temporary high, beyond pages already counted."""
+    held = u["private"] + u["swap"] if u else 0
+    return max(0, c["standby_mib"] - held)
+
+
+def _local_extra(p: G.Paths, st: dict, mem: dict, running: list[dict], uses: dict,
+                 cpus: int, now: float) -> tuple[int, int, int, int]:
+    """Thread ceiling, largest individual request, unloaned runway and shared credit.
+    Each standby request must be plausible on its own; its throttle and margin spend
+    actual capacity across the whole cohort, even if its scope has not appeared yet."""
+    budget, pct = st["cpu_budget"], st["overbook_pct"]
+    strict = budget, 0, 0, 0
+    if not pct or not running or mem["swap_free"] < GIB:
+        return strict
+    if any(c.get("no_standby") or c["frozen_by"] or c["stop"]
+           for c in running):
+        return strict
+    if not _guard_ready(p, now) or (room_mib := _slice_room(st)) is None:
+        return strict
+    for c in running:
+        u = uses[c["id"]]
+        if u and (u["stalled"] >= PRESSURE_PCT or u["frozen"]):
+            return strict
+        if c.get("standby_mib") and (not _ordinary(c) or not c.get("standby_pct")
+                                     or c.get("standby_changing")
+                                     or (u and _near_high(c, u))):
+            return strict  # don't build a cohort around a legacy or struggling borrower
+        if c.get("standby_mib") and not u and populated(c["scope"]):
+            return strict  # not a new scope: we lost visibility into a live borrower
+    left, idle, cold, expected_load = _capacity(p, st, mem, running, uses, room_mib, now)
+    credit = _credit(idle, pct, mem)
+    largest = left + credit - STANDBY_PAD
+    runway = left - STANDBY_PAD
+    for c in running:
+        if c.get("standby_mib"):
+            runway -= _pending(c, uses[c["id"]]) + STANDBY_PAD
+    if runway + credit < GIB:
+        return strict
+    try:
+        load = max(os.getloadavg()[0], expected_load)
+    except OSError:
+        load = None
+    ceiling = _thread_ceiling(budget, cpus, cold, load, pct)
+    return ceiling, largest, runway, credit
+
+
+def _near_high(c: dict, u: dict) -> bool:
+    return u["private"] + u["swap"] >= c["standby_mib"] * 0.85 or u["stalled"] >= PRESSURE_PCT
+
+
+def _standby_high(need: int, runway: int, expected: int) -> int:
+    """Start small when all spare RAM is lent. Leave space above the forecast for the
+    85% brake. A job needing more than half its declaration should wait for a normal seat."""
+    return min(need // 2, max(2 * GIB, runway, math.ceil(expected * 1.25)))
+
+
 def _scope_of(pid: int, scopes: dict[str, dict]) -> dict | None:
     """The lease whose scope holds the process (its cgroup is the scope or below it), or None."""
     cg = A.pid_cgroup(pid)
@@ -601,8 +784,9 @@ def review(p: G.Paths, extra: dict | None = None, gpu: dict | None = None) -> di
 
 
 def _review(p: G.Paths, extra: dict | None,
-            gpu: dict | None) -> tuple[dict[str, str | None], dict[str, int]]:
-    """review(), and {lease id: the class slot it gets} for the waiters that may start."""
+            gpu: dict | None) -> tuple[dict[str, str | None], dict[str, int], dict[str, int]]:
+    """One pass over the line: wait reasons, assigned class slots and standby throttles."""
+    standby: dict[str, int] = {}
     now = time.time()
     st = settings(p)
     mem = meminfo(p)
@@ -611,11 +795,15 @@ def _review(p: G.Paths, extra: dict | None,
     waiters = line(p, [c for c in leases if c["state"] == "waiting"] + ([extra] if extra else []))
     everyone = leases + ([extra] if extra else [])
     table = projects.read(p)
-    promised = sum(promise_mib(c, scope_usage(c)) for c in running)
+    uses = {c["id"]: scope_usage(c) for c in running}
+    promised = sum(promise_mib(c, uses[c["id"]]) for c in running)
     free = mem["available"] - promised - int(st["floor_gib"] * GIB)
     cpus = sum(c["cpus"] for c in running)
     most = most_ram(p)
     held = room(p)
+    ceiling, largest, runway, credit = _local_extra(p, st, mem, running, uses, cpus, now)
+    if held["on"]:
+        ceiling, largest = st["cpu_budget"], 0
     # The GPU rule (docs/DESIGN.md, section 5): the jobs on the GPU and what is free beside them.
     # A job admitted earlier in this pass counts as running for the later ones, with its declared
     # VRAM and as one more GPU job.
@@ -632,9 +820,17 @@ def _review(p: G.Paths, extra: dict | None,
     blocked: dict[str, str] = {}  # a resource -> the first job waiting for it
     out = {}
 
-    def admit(c: dict) -> None:  # as if started: the next waiter in this pass sees what is left
-        nonlocal free, cpus, vram, held_mib
+    def admit(c: dict, high: int = 0) -> None:
+        nonlocal free, cpus, vram, held_mib, runway, largest, ceiling
         out[c["id"]] = None
+        if c.get("no_standby") or c["prio"] == USER:
+            ceiling, largest = st["cpu_budget"], 0
+        if high:
+            standby[c["id"]] = high
+            runway -= high + STANDBY_PAD
+        else:
+            runway -= c["ram_mib"]
+            largest -= c["ram_mib"]
         free -= c["ram_mib"]
         cpus += c["cpus"]
         if c["gpu"]:
@@ -693,15 +889,26 @@ def _review(p: G.Paths, extra: dict | None,
         if held["on"]:
             why.append(f"the user asked for room (since {G._clock(held['since'])})")
             lacks.append("room")
-        if c["ram_mib"] > free:
+        borrow = _ordinary(c) and c["ram_mib"] <= largest
+        expected = high = 0
+        if borrow and c["ram_mib"] > free:
+            expected, _ = _forecast(p, c, now)
+            high = _standby_high(c["ram_mib"], runway, expected)
+            borrow = GIB <= high <= runway + credit and expected <= high * 0.8
+        if c["ram_mib"] > free and not borrow:
             why.append(f"RAM: needs {gib(c['ram_mib'])} GiB, {gib(max(0, free))} GiB free above "
                        f"the {st['floor_gib']:g} GiB floor ({gib(mem['available'])} available, "
                        f"{gib(promised)} promised)")
+            if expected:
+                why.append(f"standby: recent runs need about {gib(expected)} GiB, "
+                           f"only {gib(max(0, min(high, runway + credit)))} GiB backed")
             lacks.append("ram")
         elif "ram" in blocked:
             why.append(f"behind {blocked['ram']}, which waits for RAM")
-        if c["cpus"] and cpus and cpus + c["cpus"] > st["cpu_budget"]:
-            why.append(f"CPU: {cpus} of {st['cpu_budget']} threads promised, needs {c['cpus']}")
+        base = st["cpu_budget"]
+        cpu_max = ceiling if borrow else base
+        if cpus and (c["cpus"] or c.get("no_standby")) and cpus + c["cpus"] > cpu_max:
+            why.append(f"CPU: {cpus} of {base} threads promised, needs {c['cpus']}")
             lacks.append("cpu")
         elif c["cpus"] and "cpu" in blocked:
             why.append(f"behind {blocked['cpu']}, which waits for CPU")
@@ -748,11 +955,11 @@ def _review(p: G.Paths, extra: dict | None,
                 if not (elsewhere and resource in ("ram", "cpu")):
                     blocked.setdefault(resource, c["name"])
             continue
-        admit(c)
+        admit(c, high)
         if slot is not None:
             taken[(c["cls"], slot)] = c["name"]
             slots[c["id"]] = slot
-    return out, slots
+    return out, slots, standby
 
 
 def limits_of(kind: str, ram_mib: int | None, max_mib: int | None, swap_mib: int | None,
@@ -811,7 +1018,7 @@ def new_lease(p: G.Paths, *, kind: str, name: str, project: str, prio: int,
               agent: str | None = None, note: str | None = None, ram_mib: int | None = None,
               max_mib: int | None = None, swap_mib: int | None = None, cpus: int | None = None,
               cpu_limit: float | None = None, vram_mib: int | None = None, gpu: bool = False,
-              nice: int | None = None, classed: bool = False,
+              nice: int | None = None, classed: bool = False, no_standby: bool = False,
               owner_pid: int | None = None, ttl_s: float | None = None, card: str | None = None,
               scoped: bool = True, resumable: bool = False) -> dict:
     """A lease's record, filled in from its kind: unwritten, under no lock. A GPU job is one
@@ -842,7 +1049,7 @@ def new_lease(p: G.Paths, *, kind: str, name: str, project: str, prio: int,
         "touched": now, "started": None, "renewed": now, "ttl_s": ttl_s, "owner_pid": owner_pid,
         "owner_start": owner_start, "scope": None, "scoped": scoped, "cpu_limit": cpu_limit,
         "vram_mib": vram, "gpu": k["gpu"] or vram > 0 or gpu, "cls": cls,
-        "exclusive": False, "window": False,
+        "exclusive": False, "window": False, "no_standby": no_standby,
         "slot": None, "gpu_undeclared": False, "nice": k["nice"] if nice is None else nice,
         "affinity": k["affinity"], "why": None, "peak_mib": 0, "frozen_by": None,
         "frozen_at": None, "stop": None, "stop_at": None, "resumable": resumable,
@@ -879,9 +1086,11 @@ def enter(p: G.Paths, lease: dict) -> dict:
     return lease
 
 
-def start(p: G.Paths, lease: str, slot: int | None = None) -> dict:
+def start(p: G.Paths, lease: str, slot: int | None = None, standby_mib: int | None = None) -> dict:
     """A waiter that may start becomes running (under the lock), with its class slot if any."""
-    return update(p, lease, state="running", started=time.time(), why=None, slot=slot)
+    return update(p, lease, state="running", started=time.time(), why=None, slot=slot,
+                  standby_mib=standby_mib, was_standby=bool(standby_mib),
+                  standby_pct=settings(p)["overbook_pct"] if standby_mib else 0)
 
 
 def settle(p: G.Paths) -> None:
@@ -929,6 +1138,11 @@ def finish(p: G.Paths, lease: dict, how: str, code: int | None = None) -> dict:
            "ram_mib": lease["ram_mib"], "max_mib": lease["max_mib"], "peak_mib": lease["peak_mib"],
            "started": lease["started"], "ended": time.time(),
            "available_mib": meminfo(p)["available"]}
+    row["scoped"] = lease["scoped"]
+    if lease.get("was_standby"):
+        row["was_standby"] = True
+    if "peak_load" in lease:
+        row["peak_load"] = lease["peak_load"]
     row["text"] = ended_text(row)
     _record(p, row)
     lease_path(p, lease["id"]).unlink(missing_ok=True)
@@ -1005,7 +1219,8 @@ def scope_argv(lease: dict, command: list[str]) -> list[str]:
     session, descriptors, environment and directory are the caller's. OOMPolicy=kill takes the
     whole group down at MemoryMax. The description names the job and its limit, as KDE's alert
     may show it (docs/REFERENCE.md)."""
-    props = [f"MemoryHigh={lease['ram_mib']}M", f"MemoryMax={lease['max_mib']}M",
+    high = lease.get("standby_mib") or lease["ram_mib"]
+    props = [f"MemoryHigh={high}M", f"MemoryMax={lease['max_mib']}M",
              f"MemorySwapMax={lease['swap_mib']}M", f"CPUWeight={CPU_WEIGHT[lease['prio']]}",
              "OOMPolicy=kill", f"TimeoutStopSec={STOP_GRACE_S}"]
     if lease["cpu_limit"]:
@@ -1072,6 +1287,8 @@ def set_limits(p: G.Paths, lease: str, ram_mib: int | None = None, max_mib: int 
     c = read_lease(p, lease)
     if c is None:
         raise Refused(f"no lease {lease}")
+    if c.get("standby_mib"):
+        raise Refused(f"{c['name']} is on RAM standby: wait for its full need before changing limits")
     new = {"ram_mib": c["ram_mib"] if ram_mib is None else ram_mib,
            "max_mib": c["max_mib"] if max_mib is None else max_mib,
            "swap_mib": c["swap_mib"] if swap_mib is None else swap_mib}
@@ -1365,7 +1582,7 @@ def wait_for_room(p: G.Paths, lease: dict, wait_s: float,
             if update(p, lease["id"], touched=time.time()) is None:
                 out(f"[broker] {lease['name']}: its lease was ended while it waited")
                 return None
-            whys, slots = _review(p, None, gpu)
+            whys, slots, standby = _review(p, None, gpu)
             why = whys[lease["id"]]
             fresh = why is None and lease["gpu"] and gpu["at"] < asked
             if fresh:  # judged on an older reading: judge it again on a new one, at once
@@ -1373,7 +1590,7 @@ def wait_for_room(p: G.Paths, lease: dict, wait_s: float,
             if why is None:
                 fd, why = _take_slot(p, lease, slots.get(lease["id"]))
                 if why is None:
-                    return start(p, lease["id"], slots.get(lease["id"])), fd
+                    return start(p, lease["id"], slots.get(lease["id"]), standby.get(lease["id"])), fd
             update(p, lease["id"], why=why)
         now = time.time()
         waited = now - began
@@ -1388,7 +1605,8 @@ def wait_for_room(p: G.Paths, lease: dict, wait_s: float,
         time.sleep(poll_s())
 
 
-FROZEN_BY = {"guard": f"the guard, as memory is short (at most {FREEZE_MAX_S / 60:.0f} min)",
+FROZEN_BY = {"standby": "the guard while RAM is tight (standby)",
+             "guard": f"the guard, as memory is short (at most {FREEZE_MAX_S / 60:.0f} min)",
              "room": "Make room, until the user gives it back", "user": "hand, until it is thawed"}
 
 
@@ -1425,6 +1643,8 @@ def _supervise(p: G.Paths, lease: dict, argv: list[str], out, slot_fd: int | Non
             if used is not None and now and used["peak"] > now["peak_mib"]:
                 with locked(p):
                     update(p, lease["id"], peak_mib=used["peak"])
+            if now and now.get("standby_mib") and not guard_running(p):
+                ensure_guard(p)  # a parked job must not be stranded by a guard restart
             if now and now["gpu_undeclared"] and not told_gpu:
                 out(f"[broker] {lease['name']}: it uses the GPU but declared none, so it counts "
                     "as a GPU job from now on: declare it next time (--vram-mib N, or a GPU kind)")
@@ -1444,7 +1664,8 @@ def _supervise(p: G.Paths, lease: dict, argv: list[str], out, slot_fd: int | Non
 def run(p: G.Paths, command: list[str], *, kind: str, name: str | None, project: str | None,
         agent: str | None = None, note: str | None = None, prio: str, ram_mib: int | None,
         max_mib: int | None, swap_mib: int | None, cpus: int | None, cpu_limit: float | None,
-        vram_mib: int | None, gpu: bool = False, nice: int | None = None, wait_s: float,
+        vram_mib: int | None, gpu: bool = False, nice: int | None = None, no_standby: bool = False,
+        wait_s: float,
         out) -> int:
     """`broker run`. Exit code: the command's own; EXIT_WAITED if it never started."""
     if not command:
@@ -1453,6 +1674,11 @@ def run(p: G.Paths, command: list[str], *, kind: str, name: str | None, project:
         raise Refused(f"{command[0]}: no such program")
     nested = os.environ.get("BROKER_LEASE")
     if nested and _inside(nested):  # inside a lease: same limits, no line, no new scope
+        if no_standby:
+            outer = read_lease(p, nested)
+            if not outer or outer.get("standby_mib"):
+                raise Refused("cannot guarantee no standby inside this lease: pass --no-standby "
+                              "to the outer run")
         os.execvp(command[0], command)
     who = name or Path(command[0]).name
     floor = kind_row(kind)["nice"] or 0
@@ -1463,7 +1689,7 @@ def run(p: G.Paths, command: list[str], *, kind: str, name: str | None, project:
                       agent=projects.agent(agent), note=note,
                       prio=USER if kind == "game" else PRIOS[prio], ram_mib=ram_mib,
                       max_mib=max_mib, swap_mib=swap_mib, cpus=cpus, cpu_limit=cpu_limit,
-                      vram_mib=vram_mib, gpu=gpu, nice=nice, classed=True,
+                      vram_mib=vram_mib, gpu=gpu, nice=nice, classed=True, no_standby=no_standby,
                       owner_pid=os.getpid())
     check_job(lease)
     if lease["scoped"]:
@@ -1485,6 +1711,9 @@ def run(p: G.Paths, command: list[str], *, kind: str, name: str | None, project:
         out(f"[broker] {who}: started as {held['id']}: need {gib(held['ram_mib'])} GiB, limit "
             f"{gib(held['max_mib'])} GiB, swap {gib(held['swap_mib'])} GiB"
             + (f", {held['cls']} slot {held['slot']}" if held["cls"] else ""))
+    if held.get("standby_mib"):
+        out(f"[broker] {who}: RAM standby, throttle at {gib(held['standby_mib'])} GiB; "
+            "may pause when memory is tight")
     left = vram_left(p) if kind == "game" else None
     if left:
         out(f"[broker] {left}")
@@ -1840,6 +2069,130 @@ def _stop_first(p: G.Paths, order: list[dict], how: str, why: str) -> dict | Non
     return None
 
 
+def _park_standby(p: G.Paths, jobs: list[dict]) -> None:
+    """One bounded systemctl call for the whole surge, newest first. Multi-unit freeze
+    can partly succeed (e.g. a scope exited). Record observed successes, report the error
+    and retry the others next tick. Never assume a freeze gives the machine pages back."""
+    succeeded = False
+    try:
+        systemctl("freeze", *(c["scope"] for c in jobs))
+        succeeded = True
+    finally:
+        with locked(p):
+            for c in jobs:
+                if not succeeded and not (scope_usage(c) or {}).get("frozen"):
+                    continue
+                current = read_lease(p, c["id"])
+                if current and not current["frozen_by"] and not current["stop"]:
+                    update(p, c["id"], frozen_by="standby", frozen_at=time.time())
+
+
+def _standby_step(p: G.Paths, memo: dict) -> None:
+    """Protect the entire cohort on every tick. Park newest first; only one oldest
+    eligible job gets to spend restored headroom after a fresh stable interval."""
+    now = time.time()
+    running = [c for c in read_leases(p) if c["state"] == "running"]
+    jobs = sorted((c for c in running if c.get("standby_mib")),
+                  key=lambda c: (c["started"], c["id"]))
+    if not jobs or room(p)["on"]:
+        memo.pop("recovery", None)
+        memo.pop("runway", None)
+        return
+    uses = {c["id"]: scope_usage(c) for c in running}
+    st, mem = settings(p), meminfo(p)
+    room_mib = _slice_room(st)
+    pressure = room_mib is None or mem["swap_free"] < GIB
+    left, idle, _, _ = _capacity(p, st, mem, running, uses, room_mib or 0, now)
+    # Reserve for another sampling interval if headroom is falling quickly. No lending
+    # against an older guard's jobs; a setting change affects new admissions only.
+    raw = min(room_mib or 0, mem["available"] - int(st["floor_gib"] * GIB))
+    last, previous = memo.get("runway", (now, raw))
+    memo["runway"] = now, raw
+    if 0 < now - last < GUARD_FRESH_S:
+        left -= max(0, previous - raw)
+    pct = max(c.get("standby_pct", 0) for c in jobs)
+    credit = _credit(idle, pct, mem)
+
+    # Private pages and swapped-out bytes are charged even for parked jobs. Reserve
+    # growth to the throttle only while running, with half the launch cushion as a brake.
+    active = {}
+    park = set()
+    for c in jobs:
+        cid = c["id"]
+        u = uses[cid]
+        if not _ordinary(c) or (c["frozen_by"] == "standby" and not c["stop"] and u):
+            continue
+        active[cid] = _pending(c, u) + STANDBY_PAD // 2
+        if c["frozen_by"] or c["stop"]:
+            continue
+        if not u:
+            if populated(c["scope"]):
+                park.add(cid)
+        elif pressure or _near_high(c, u):
+            park.add(cid)
+    left -= sum(active.values())
+    deficit = -left - credit - sum(active[cid] for cid in park)
+    for c in reversed(jobs):
+        if deficit <= 0:
+            break
+        cid = c["id"]
+        if cid in active and not c["frozen_by"] and not c["stop"] and uses[cid] and cid not in park:
+            park.add(cid)
+            deficit -= active[cid]
+    if park:
+        memo.pop("recovery", None)
+        _park_standby(p, [c for c in reversed(jobs) if c["id"] in park])
+        return
+
+    # Promote against strict headroom, not idle credit. Otherwise a small job can
+    # resume capped, but not one that grew into the brake (no thaw/reclaim loop).
+    for c in jobs:
+        cid = c["id"]
+        u = uses[cid]
+        if pressure or not u or c["stop"] or c["frozen_by"] not in (None, "standby"):
+            continue
+        held = u["private"] + u["swap"]
+        # A newly detected GPU job already costs its full need in _capacity.
+        growth = max(0, c["ram_mib"] - held) if _ordinary(c) else 0
+        promote = left + active.get(cid, 0) >= growth + STANDBY_PAD
+        resume = (_ordinary(c) and c["frozen_by"] == "standby" and held < c["standby_mib"] * 0.65
+                  and left + credit >= _pending(c, u) + STANDBY_PAD
+                  and u["stalled"] < PRESSURE_PCT)
+        if promote or resume:
+            break
+    else:
+        memo.pop("recovery", None)
+        return
+    key = cid, promote
+    prev, since, last = memo.get("recovery", (None, now, now))
+    if prev != key or not 0 <= now - last < GUARD_FRESH_S:
+        since = now
+    memo["recovery"] = key, since, now
+    if now - since < STANDBY_RECOVERY_S:
+        return
+
+    # Do not let a concurrent loan spend the same headroom while systemd raises the
+    # throttle. Never hold the lock over a bus call. A failed operation stays marked.
+    with locked(p):
+        current = read_lease(p, cid)
+        live = {j["id"] for j in read_leases(p) if j["state"] == "running"}
+        if (not current or current["frozen_by"] != c["frozen_by"] or current["stop"]
+                or _ordinary(current) != _ordinary(c) or room(p)["on"] or live != set(uses)):
+            memo.pop("recovery", None)
+            return
+        update(p, cid, standby_changing=True)
+    target = c["ram_mib"] if promote else c["standby_mib"]
+    systemctl("set-property", "--runtime", c["scope"], f"MemoryHigh={target}M")
+    if c["frozen_by"] == "standby":
+        current = read_lease(p, cid)
+        if not current or current["frozen_by"] != "standby" or current["stop"]:
+            return
+        thaw(p, current)
+    with locked(p):
+        update(p, cid, standby_changing=False, standby_mib=None if promote else target)
+    memo.pop("recovery", None)
+
+
 def _memory_step(p: G.Paths, memo: dict) -> None:
     """Below the lines, shed one job and wait for the effect; above the floor, thaw. A guard's
     freeze is bounded: after FREEZE_MAX_S the job is thawed, or stopped if memory is still short."""
@@ -1871,7 +2224,8 @@ def _memory_step(p: G.Paths, memo: dict) -> None:
         else:  # none left, or none that would stop
             _warn_outside(p, memo, available, leases, used)
     elif available < soft:
-        ready = [c for c in order if not c["frozen_by"] and not c["card"]]
+        ready = [c for c in order if not c["frozen_by"] and not c["card"]
+                 and not c.get("standby_mib")]
         if ready:
             freeze(p, ready[0], "guard")
             memo["shed"] = now
@@ -1905,7 +2259,27 @@ def _gpu_step(p: G.Paths, memo: dict) -> None:
     mark_undeclared(p, gpu)
 
 
-GUARD_STEPS = (_settle_step, _requeue_step, _room_step, _limit_step, _memory_step, _gpu_step)
+def _load_step(p: G.Paths, memo: dict) -> None:
+    """Keep the peak one-minute load sampled during each ordinary long run."""
+    now = time.time()
+    if now - memo.get("load_sample", 0) < 10:
+        return
+    memo["load_sample"] = now
+    for c in read_leases(p):
+        if (c["state"] != "running" or c["stop"] or c["frozen_by"] or c["card"] or c["gpu"]
+                or c.get("was_standby") or now - c["started"] < WARM_S):
+            continue
+        if c["scope"]:
+            load = os.getloadavg()[0]
+        else:
+            continue
+        if load is not None and 0 <= load < 2**31 and load > c.get("peak_load", -1):
+            with locked(p):
+                update(p, c["id"], peak_load=load)
+
+
+GUARD_STEPS = (_settle_step, _requeue_step, _room_step, _standby_step, _limit_step,
+               _memory_step, _gpu_step, _load_step)
 
 
 def guard_tick(p: G.Paths, memo: dict, out=print) -> None:
@@ -2004,6 +2378,10 @@ def guard(p: G.Paths, out=print) -> int:
     try:
         while True:
             guard_tick(p, memo, out)
+            try:
+                (p.broker / ".standby-v2").touch()  # understands shared standby
+            except OSError as e:
+                out(f"guard: standby disabled: {e}", flush=True)
             idle = None if anything_to_guard(p) else idle or time.time()
             if idle is not None and time.time() - idle >= guard_idle_s():
                 out(f"guard: nothing to guard; exiting {time.strftime('%F %T')}", flush=True)
@@ -2056,6 +2434,7 @@ def job_row(c: dict, u: dict | None, now: float, vram: dict[str, int]) -> dict:
         "id": c["id"], "name": c["name"], "kind": c["kind"], "project": c["project"],
         "agent": c["agent"], "note": c["note"], "prio": c["prio"], "card": c["card"],
         "state": job_state(c, u), "started": c["started"], "ram_mib": c["ram_mib"],
+        "standby_mib": c.get("standby_mib"), "no_standby": bool(c.get("no_standby")),
         "max_mib": c["max_mib"], "swap_mib": c["swap_mib"], "cpus": c["cpus"],
         "cpu_limit": c["cpu_limit"], "vram_mib": c["vram_mib"],
         "used_mib": u["private"] if u else None, "swap_used_mib": u["swap"] if u else None,
@@ -2165,6 +2544,13 @@ def panel(p: G.Paths, cards: list[dict], gpu: dict) -> dict:
     uses = {c["id"]: scope_usage(c) for c in leases if c["state"] == "running"}
     jobs = [job_row(c, uses[c["id"]], now, use["meas"] if use else {}) for c in leases
             if c["state"] == "running"]
+    active = {c["id"]: c for c in leases if c["state"] == "running"}
+    for j in jobs:
+        c = active[j["id"]]
+        if _ordinary(c):
+            peak, busy_load = _forecast(p, c, now)
+            if peak or busy_load:
+                j["forecast"] = {"ram_mib": peak, "load": busy_load}
     jobs += unlimited_cards(cards, leases, now)
     busy = _machine_cpu(now)
     for key in set(_cpu_seen) - {j["id"] for j in jobs} - {"machine"}:
@@ -2190,6 +2576,7 @@ def panel(p: G.Paths, cards: list[dict], gpu: dict) -> dict:
                      "agent": c["agent"], "note": c["note"], "prio": c["prio"],
                      "ram_mib": c["ram_mib"], "cpus": c["cpus"], "vram_mib": c["vram_mib"],
                      "gpu": c["gpu"], "cls": c["cls"],
+                     "no_standby": bool(c.get("no_standby")),
                      "requested": c["requested"],
                      "why": whys.get(c["id"]) or c["why"] or "next up"} for c in waiting],
         "classes": class_rows(p, leases),
@@ -2201,6 +2588,13 @@ def panel(p: G.Paths, cards: list[dict], gpu: dict) -> dict:
 
 
 def format_job(j: dict) -> str:
+    forecast = j.get("forecast", {})
+    recent = []
+    if forecast.get("ram_mib"):
+        recent.append(f"{gib(forecast['ram_mib'])} GiB reserve")
+    if forecast.get("load"):
+        recent.append(f"machine load {forecast['load']:.1f}")
+    hint = "; from history: " + ", ".join(recent) if recent else ""
     limit = f"limit {gib(j['max_mib'])}" if j["limited"] else "no limits"
     used = "?" if j["used_mib"] is None else gib(j["used_mib"])
     need = "?" if j["ram_mib"] is None else gib(j["ram_mib"])
@@ -2208,13 +2602,17 @@ def format_job(j: dict) -> str:
     if j["gpu"]:
         vram = f"VRAM {j['vram_used_mib'] or 0} of {j['vram_mib'] or 0} MiB"
         more.append(vram + (" (undeclared)" if j["gpu_undeclared"] else ""))
+    if j.get("no_standby"):
+        more.append("no standby")
+    if j.get("standby_mib"):
+        more.append(f"RAM standby (throttle at {gib(j['standby_mib'])} GiB)")
     if j["cls"] is not None:
         more.append(f"{j['cls']} slot {j['slot']}")
     if j["nice"] is not None:
         more.append(f"nice {j['nice']}")
     if j["affinity"] is not None:
         more.append(f"CPUs {j['affinity']}")
-    return f"{j['id']:<36} {j['state']:<10} uses {used} of {need} GiB, {limit}; {', '.join(more)}"
+    return f"{j['id']:<36} {j['state']:<10} uses {used} of {need} GiB, {limit}; {', '.join(more)}{hint}"
 
 
 def format_status(s: dict) -> str:
@@ -2229,7 +2627,8 @@ def format_status(s: dict) -> str:
         f"promised; floor {st['floor_gib']:g}, soft {st['soft_gib']:g}, hard {st['hard_gib']:g}, "
         f"reaper {m['reaper_gib']:g}",
         f"swap  {gib(m['swap_total'] - m['swap_free'])} of {gib(m['swap_total'])} GiB used",
-        f"CPU   {busy}load {c['load']:.1f}, {c['promised']} of {st['cpu_budget']} promised",
+        f"CPU   {busy}load {c['load']:.1f}, {c['promised']} of {st['cpu_budget']} promised"
+        + (" (overbooked)" if c["promised"] > st["cpu_budget"] else ""),
         vram]
     for cls in s["classes"]:
         who = ", ".join(f"{h['name']}" + (f" (pid {h['pid']}, outside)" if h["outside"] else "")
@@ -2289,6 +2688,8 @@ def control(p: G.Paths, action: str, body: dict) -> str:
         return f"stopping {c['name']}"
     if not c["scope"]:
         raise Refused(f"{c['name']} has no processes to {action}")
+    if c["frozen_by"] == "standby":
+        raise Refused(f"{c['name']} is on RAM standby: the guard will thaw it when safe")
     if action == "freeze":
         freeze(p, c, "user")
         return f"froze {c['name']}"
@@ -2317,6 +2718,7 @@ run and lease options: --kind KIND --name N --project P --agent A --note TEXT --
   --cpus N --vram-mib N (above 0: a GPU job) --gpu (a GPU job: needs --vram-mib)
   --prio low|normal|high --wait-s S; run only: --max-gib N --swap-gib N
   --cpu-limit N (a reservation has no limits) --nice N (0-19, never below the kind's)
+  --no-standby (no standby pause or CPU overbooking alongside this job)
 kinds (config.kinds(): the config file may change them or add more):
 {kinds}"""
 
@@ -2389,12 +2791,14 @@ def _main(p: G.Paths, cmd: str, rest: list[str]) -> int:
         cut = rest.index("--")
         ap = _job_parser(cmd)
         ap.add_argument("--nice", type=int)
+        ap.add_argument("--no-standby", action="store_true",
+                        help="no standby pause or CPU overbooking alongside this job")
         a = ap.parse_args(rest[:cut])
         return run(p, rest[cut + 1:], kind=_declared_kind(a.kind), name=a.name,
                    project=a.project, agent=a.agent, note=a.note, prio=a.prio,
                    ram_mib=_mib(a.ram_gib), max_mib=_mib(a.max_gib), swap_mib=_mib(a.swap_gib),
                    cpus=a.cpus, cpu_limit=a.cpu_limit, vram_mib=a.vram_mib, gpu=a.gpu,
-                   nice=a.nice, wait_s=a.wait_s, out=_say)
+                   nice=a.nice, no_standby=a.no_standby, wait_s=a.wait_s, out=_say)
     if cmd == "lease":
         ap = _job_parser(cmd)
         ap.add_argument("--owner-pid", type=int)

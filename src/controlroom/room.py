@@ -324,6 +324,10 @@ def _running(snap: dict, panel: dict) -> list[dict]:
         card = cards.get(j["card"]) if j["card"] else None
         kind = "card" if j["card"] else ("game" if j["kind"] == "game" else "run")
         declared, used = j["vram_mib"] or 0, j["vram_used_mib"]
+        note = j["note"]
+        if j.get("standby_mib"):
+            standby = f"RAM standby: throttle at {B.gib(j['standby_mib'])} GiB; may pause for memory"
+            note = f"{standby}. {note}" if note else standby
         rows.append({
             "id": j["card"] or j["id"], "type": kind,
             "name": card["name"] if card else j["name"],
@@ -340,7 +344,7 @@ def _running(snap: dict, panel: dict) -> list[dict]:
             "vram": None if not declared and not used else {
                 "used": used, "declared": declared, "undeclared": j["gpu_undeclared"]},
             "cpu": {"used": j["cpu_used"], "cpus": j["cpus"], "limit": j["cpu_limit"]},
-            "last_line": card["last_line"] if card else None, "note": j["note"],
+            "last_line": card["last_line"] if card else None, "note": note,
             # a card running with no lease (broker.unlimited_cards) is listed under its own id
             "lease": None if j["state"] == "no limits" else j["id"], "card": j["card"],
             "frozen_by": j["frozen_by"], "host": None})

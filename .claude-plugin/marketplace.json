@@ -1,6 +1,6 @@
 {
   "name": "controlroom",
-  "description": "controlroom: a job queue, resource broker and dashboard for one workstation shared by AI agents, with an Agent Skill that teaches agents to use it.",
+  "description": "Coordinate coding agents across repositories with one GPU queue, shared CPU and RAM budgets, and a local dashboard that explains each wait.",
   "owner": {
     "name": "bmarinescu"
   },
@@ -8,7 +8,7 @@
     {
       "name": "controlroom",
       "source": "./",
-      "description": "GPU job queue, cgroup resource broker and local dashboard for a shared Linux workstation."
+      "description": "Teach coding agents to share one Linux workstation: queue GPU runs, borrow idle RAM for builds, and protect timing tests from standby pauses. Requires the controlroom CLI."
     }
   ]
 }

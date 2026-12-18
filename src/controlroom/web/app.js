@@ -759,7 +759,8 @@ const DIALOGS = {
   'dlg-settings': () => {
     const st = S.data.settings;
     const label = { floor_gib: 'Floor: no job is admitted below, GiB', soft_gib: 'Soft line: freeze below, GiB', hard_gib: 'Hard line: stop below, GiB',
-      cpu_budget: 'CPU threads promised at once', vram_headroom_mib: 'VRAM headroom beside a job, MiB', gpu_max_jobs: 'GPU jobs at once',
+      cpu_budget: 'Base CPU thread budget', overbook_pct: 'Extra CPU and share of idle RAM promises, % (0–50)',
+      vram_headroom_mib: 'VRAM headroom beside a job, MiB', gpu_max_jobs: 'GPU jobs at once',
       slice_high_gib: 'All jobs together slow at, GiB', slice_max_gib: 'All jobs together, at most, GiB', slice_swap_gib: 'All jobs\' swap, GiB',
       slice_cpu_weight: 'CPU weight against the desktop\'s 100', room_target_gib: 'Make room works for, GiB available', room_hours: 'Room ends by itself after, hours' };
     const fields = Object.keys(label).filter((k) => k in st).map((k) => `<label>${label[k]}<input type="number" name="${k}" step="any" value="${st[k]}"></label>`).join('');
