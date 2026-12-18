@@ -51,7 +51,7 @@ import time
 from pathlib import Path
 
 from controlroom import adapters as A
-from controlroom import config, projects
+from controlroom import config, projects, timing
 from controlroom import queue as G
 from controlroom.adapters import Failed, systemctl
 
@@ -799,11 +799,21 @@ def _review(p: G.Paths, extra: dict | None,
     promised = sum(promise_mib(c, uses[c["id"]]) for c in running)
     free = mem["available"] - promised - int(st["floor_gib"] * GIB)
     cpus = sum(c["cpus"] for c in running)
+    protected = any(c.get("no_standby") for c in running)
     most = most_ram(p)
     held = room(p)
     ceiling, largest, runway, credit = _local_extra(p, st, mem, running, uses, cpus, now)
     if held["on"]:
         ceiling, largest = st["cpu_budget"], 0
+    # A guarded timing run needs physical headroom, not the general overbooking
+    # ceiling. Long-idle services still pay full RAM; only their CPU charge can fall.
+    window = None
+    if (not held["on"] and (protected or any(c.get("no_standby") for c in waiters))
+            and _guard_ready(p, now)):
+        window = timing.room(p.broker, st["cpu_budget"], st["overbook_pct"],
+                             running, uses, now - WARM_S, USER)
+    siblings = 0  # extra physical room reserved for protected starts in this pass
+    latest_request = max((j["requested"] for j in running if j["cpus"]), default=0)
     # The GPU rule (docs/DESIGN.md, section 5): the jobs on the GPU and what is free beside them.
     # A job admitted earlier in this pass counts as running for the later ones, with its declared
     # VRAM and as one more GPU job.
@@ -822,8 +832,14 @@ def _review(p: G.Paths, extra: dict | None,
 
     def admit(c: dict, high: int = 0) -> None:
         nonlocal free, cpus, vram, held_mib, runway, largest, ceiling
+        nonlocal protected, siblings
         out[c["id"]] = None
-        if c.get("no_standby") or c["prio"] == USER:
+        if c.get("no_standby"):
+            siblings += c["cpus"]
+        if c["cpus"] and "backfill" in blocked:
+            blocked["cpu"] = blocked["backfill"]
+        protected = protected or bool(c.get("no_standby"))
+        if protected or c["prio"] == USER:
             ceiling, largest = st["cpu_budget"], 0
         if high:
             standby[c["id"]] = high
@@ -889,7 +905,7 @@ def _review(p: G.Paths, extra: dict | None,
         if held["on"]:
             why.append(f"the user asked for room (since {G._clock(held['since'])})")
             lacks.append("room")
-        borrow = _ordinary(c) and c["ram_mib"] <= largest
+        borrow = _ordinary(c) and c["ram_mib"] <= largest and "backfill" not in blocked
         expected = high = 0
         if borrow and c["ram_mib"] > free:
             expected, _ = _forecast(p, c, now)
@@ -905,10 +921,18 @@ def _review(p: G.Paths, extra: dict | None,
             lacks.append("ram")
         elif "ram" in blocked:
             why.append(f"behind {blocked['ram']}, which waits for RAM")
+        strict = protected or c.get("no_standby") or "backfill" in blocked
         base = st["cpu_budget"]
-        cpu_max = ceiling if borrow else base
-        if cpus and (c["cpus"] or c.get("no_standby")) and cpus + c["cpus"] > cpu_max:
-            why.append(f"CPU: {cpus} of {base} threads promised, needs {c['cpus']}")
+        cpu_max = ceiling if borrow and not strict else base
+        if strict and window:
+            cpu_max = window.ceiling - (siblings if window.smt else 0)
+        if cpus and (c["cpus"] or strict) and cpus + c["cpus"] > cpu_max:
+            reason = ""
+            if strict and window:
+                reason = (f" (no standby; {window.idle} idle promises, "
+                          f"{window.busy} of {window.threads} busy, "
+                          f"{max(0, cpu_max - cpus)} fit now)")
+            why.append(f"CPU: {cpus} of {base} threads promised, needs {c['cpus']}{reason}")
             lacks.append("cpu")
         elif c["cpus"] and "cpu" in blocked:
             why.append(f"behind {blocked['cpu']}, which waits for CPU")
@@ -950,6 +974,13 @@ def _review(p: G.Paths, extra: dict | None,
             out[c["id"]] = "; ".join(why)
             # a place only for what could start it: RAM and threads set aside for a job that the
             # GPU or its slot still holds back would stand idle
+            # A wide timing request should not strand a usable hole. Only one
+            # younger CPU job may be in flight behind it; the head goes first
+            # again on every pass. Never skip RAM, GPU or class blockers.
+            if (strict and window and window.idle and lacks == ["cpu"] and len(why) == 1
+                    and latest_request < c["requested"] and "cpu" not in blocked):
+                blocked.setdefault("backfill", c["name"])
+                continue
             elsewhere = slot_why is not None or gpu_held
             for resource in lacks:
                 if not (elsewhere and resource in ("ram", "cpu")):
@@ -1088,7 +1119,14 @@ def enter(p: G.Paths, lease: dict) -> dict:
 
 def start(p: G.Paths, lease: str, slot: int | None = None, standby_mib: int | None = None) -> dict:
     """A waiter that may start becomes running (under the lock), with its class slot if any."""
+    # A pre-upgrade protected process has no cookie. Give *new* neighbours
+    # a distinct one instead; never modify a process already running.
+    legacy = any(j["state"] == "running" and j.get("no_standby")
+                 and not j.get("smt_guard") for j in read_leases(p))
+    current = read_lease(p, lease)
+    smt_guard = bool(current and current["scoped"] and (current.get("no_standby") or legacy))
     return update(p, lease, state="running", started=time.time(), why=None, slot=slot,
+                  smt_guard=smt_guard,
                   standby_mib=standby_mib, was_standby=bool(standby_mib),
                   standby_pct=settings(p)["overbook_pct"] if standby_mib else 0)
 
@@ -1242,14 +1280,15 @@ def scope_env(env: dict[str, str], lease: dict) -> dict[str, str]:
 
 def job_setup(lease: dict):
     """What the job's first process does before it runs the command (a Popen preexec_fn), or
-    None: the kind's nice and CPU affinity. Both pass through systemd-run --scope's exec to the
+    None: nice, CPU affinity and the timing cookie. All pass through systemd-run --scope to the
     command. The scope cannot carry them: systemd-run refuses Nice= for a scope ("Unknown
     assignment"), and AllowedCPUs= needs the cpuset controller, which the user manager is not
     given (measured, systemd 262). A job may lower its priority, never raise it: a caller already
     nicer than the kind keeps its own."""
     nice = lease["nice"]
     cpus = None if lease["affinity"] is None else cpu_list(lease["affinity"])
-    if nice is None and cpus is None:
+    smt_guard = lease.get("smt_guard")
+    if nice is None and cpus is None and not smt_guard:
         return None
 
     def apply() -> None:
@@ -1257,6 +1296,11 @@ def job_setup(lease: dict):
             os.setpriority(os.PRIO_PROCESS, 0, nice)
         if cpus is not None:
             os.sched_setaffinity(0, cpus)
+        if smt_guard:
+            err = A.set_core_cookie()
+            if err is not None:
+                print(f"[broker] {lease['name']}: could not set core-scheduling cookie "
+                      f"(--no-standby): {err}; running without it", file=sys.stderr, flush=True)
 
     return apply
 
@@ -1438,8 +1482,12 @@ def requeue_stopped(p: G.Paths) -> None:
         if card["state"] == "interrupted":
             try:
                 G.requeue(p, job)
-            except ValueError:  # its processes are still going
-                continue
+            except ValueError:
+                # The queue checks again under its lock. Another caller may have
+                # requeued it since our read; finish that transition, or retain
+                # the marker if its processes are still going.
+                if G.read_card(p, job)["state"] != "waiting":
+                    continue
         if G.read_card(p, job)["state"] == "waiting":
             G.ensure_dispatcher(p)
         settled.append(job)
@@ -2259,6 +2307,20 @@ def _gpu_step(p: G.Paths, memo: dict) -> None:
     mark_undeclared(p, gpu)
 
 
+def _timing_step(p: G.Paths, memo: dict) -> None:
+    """One clock for all waiters. Never infer idleness from a missing cgroup."""
+    counters = {}
+    for c in read_leases(p):
+        if c["state"] != "running" or not c["scope"]:
+            continue
+        try:
+            counters[c["id"]] = read_kv(A.scope_dir(c["scope"]) / "cpu.stat")["usage_usec"]
+        except (OSError, KeyError, ValueError):
+            continue  # scope gone or unreadable: full charge until a new window fills
+    if counters or "cpu_samples" in memo:
+        timing.sample(p.broker, memo, counters)
+
+
 def _load_step(p: G.Paths, memo: dict) -> None:
     """Keep the peak one-minute load sampled during each ordinary long run."""
     now = time.time()
@@ -2279,7 +2341,7 @@ def _load_step(p: G.Paths, memo: dict) -> None:
 
 
 GUARD_STEPS = (_settle_step, _requeue_step, _room_step, _standby_step, _limit_step,
-               _memory_step, _gpu_step, _load_step)
+               _memory_step, _timing_step, _gpu_step, _load_step)
 
 
 def guard_tick(p: G.Paths, memo: dict, out=print) -> None:
@@ -2718,7 +2780,7 @@ run and lease options: --kind KIND --name N --project P --agent A --note TEXT --
   --cpus N --vram-mib N (above 0: a GPU job) --gpu (a GPU job: needs --vram-mib)
   --prio low|normal|high --wait-s S; run only: --max-gib N --swap-gib N
   --cpu-limit N (a reservation has no limits) --nice N (0-19, never below the kind's)
-  --no-standby (no standby pause or CPU overbooking alongside this job)
+  --no-standby (no standby pause; protect CPU headroom and SMT siblings)
 kinds (config.kinds(): the config file may change them or add more):
 {kinds}"""
 
@@ -2792,7 +2854,7 @@ def _main(p: G.Paths, cmd: str, rest: list[str]) -> int:
         ap = _job_parser(cmd)
         ap.add_argument("--nice", type=int)
         ap.add_argument("--no-standby", action="store_true",
-                        help="no standby pause or CPU overbooking alongside this job")
+                        help="no standby pause; protect CPU headroom and SMT siblings")
         a = ap.parse_args(rest[:cut])
         return run(p, rest[cut + 1:], kind=_declared_kind(a.kind), name=a.name,
                    project=a.project, agent=a.agent, note=a.note, prio=a.prio,

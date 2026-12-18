@@ -1187,6 +1187,154 @@ def test_no_standby_uses_the_configured_budget_not_the_machine_thread_count(p, q
     assert "CPU: 30 of 32" in reasons(p)[late["id"]]  # beside a no-standby run: no overbooking
 
 
+@pytest.fixture
+def idle_cpu(fake, p, used, monkeypatch):
+    """20 warm idle threads (three services and two jobs), six protected, on a
+    24-thread host configured for 32. Feed actual guard decisions synthetic counters."""
+    B.set_settings(p, cpu_budget=32)
+    clock = [100.0]
+    monkeypatch.setattr(B.timing, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(B.timing, "_smt", lambda: True)
+    monkeypatch.setattr(B, "_guard_ready", lambda *args: True)
+    monkeypatch.setattr(A, "get_core_cookie", lambda: 0)
+    monkeypatch.setattr(os, "cpu_count", lambda: 24)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(24)))
+    monkeypatch.setattr(os, "getloadavg", lambda: (1.6, 2, 3))
+    monkeypatch.setattr(B.timing, "_busy_usec", lambda: int(clock[0] * 1_600_000))
+    read_kv = B.read_kv
+    monkeypatch.setattr(B, "read_kv", lambda path: (
+        {"usage_usec": used[path.parent.name]["cpu_usec"]} if path.name == "cpu.stat"
+        else read_kv(path)))
+    jobs = []
+    for i, size in enumerate((2, 8, 2, 4, 4, 6)):
+        c = lease(p, f"service{i}", ram_gib=1, cpus=size,
+                  no_standby=i == 5, started=time.time() - 180)
+        used[c["scope"]] = holds(0.1)
+        jobs.append(c)
+    memo = {}
+
+    def sample(count=6):
+        for _ in range(count):
+            clock[0] += 1
+            B._timing_step(p, memo)
+
+    return jobs, clock, sample
+
+
+@pytest.mark.parametrize("kind", ["script", "build"])
+def test_timing_idle_services_release_cpu_for_various_kinds(p, idle_cpu, kind):
+    jobs, clock, sample = idle_cpu
+    line = [lease(p, f"build{i}", state="waiting", kind=kind, ram_gib=1, cpus=n)
+            for i, n in enumerate((12, 8, 10, 12, 8, 8, 8))]
+    sample(5)  # four intervals: no evidence yet, even if a process appears idle
+    assert "CPU: 26 of 32" in reasons(p)[line[0]["id"]]
+    sample(1)
+    why = reasons(p)
+    assert why[line[0]["id"]] is None
+    assert all(why[c["id"]] for c in line[1:])  # one pass can't spend the same idle CPU twice
+    assert "20 idle promises" in why[line[1]["id"]]
+    held, _ = B.wait_for_room(p, line[0], 0, print)
+    assert not held["standby_mib"] and held["smt_guard"]  # protect a pre-upgrade neighbour
+    assert all(reasons(p)[c["id"]] for c in line[1:])  # also before the new scope appears
+    assert B.read_lease(p, jobs[-1]["id"])["no_standby"]
+
+
+def test_timing_admission_keeps_its_full_claim_and_sibling_room(p, idle_cpu):
+    jobs, _, sample = idle_cpu
+    with B.locked(p):
+        B.finish(p, jobs[-1], "done", 0)
+    gate = lease(p, "latency", state="waiting", no_standby=True, ram_gib=1, cpus=12)
+    peer = lease(p, "peer", state="waiting", ram_gib=1, cpus=8)
+    sample()
+    why = reasons(p)
+    assert why[gate["id"]] is None and "CPU:" in why[peer["id"]]
+    held, _ = B.wait_for_room(p, gate, 0, print)
+    assert held["smt_guard"] and not held.get("standby_mib")
+    assert "CPU:" in reasons(p)[peer["id"]]  # reserve siblings until it is measured
+
+
+def test_timing_backfills_one_safe_hole_but_not_a_ram_hold(p, idle_cpu, q):
+    jobs, _, sample = idle_cpu
+    head = lease(p, "wide", state="waiting", no_standby=True, cpus=18, ram_gib=1)
+    first = lease(p, "narrow", state="waiting", cpus=8, ram_gib=1)
+    last = lease(p, "tiny", state="waiting", cpus=1, ram_gib=1)
+    sample()
+    meminfo(q, 16)  # the line cannot backfill a RAM shortage
+    assert reasons(p)[first["id"]]
+    meminfo(q, 50)
+    why = reasons(p)
+    assert "CPU:" in why[head["id"]] and why[first["id"]] is None
+    assert "behind wide" in why[last["id"]]
+    B.wait_for_room(p, first, 0, print)
+    assert "behind wide" in reasons(p)[last["id"]]
+
+
+@pytest.mark.parametrize("bad", ["stale", "reset", "missing", "hot", "burst", "load", "cold",
+                                 "no-guard", "unsupported", "opt-out", "damaged"])
+def test_timing_discount_requires_live_quiet_scopes(p, used, monkeypatch, idle_cpu, bad):
+    jobs, clock, sample = idle_cpu
+    wide = jobs[1]
+    waiter = lease(p, "new", state="waiting", cpus=12, ram_gib=1)
+    usage = used[wide["scope"]]
+    usage["cpu_usec"] = 1_000_000
+    sample()
+    assert reasons(p)[waiter["id"]] is None
+    if bad == "stale":
+        clock[0] += 4
+    elif bad == "reset":
+        usage["cpu_usec"] = 0
+    elif bad == "missing":
+        del used[wide["scope"]]
+    elif bad == "hot":
+        usage["cpu_usec"] += 1_000_000
+        sample(2)  # last interval is idle; peak still counts
+    elif bad == "burst":
+        usage["cpu_usec"] += 1_000_000  # even between samples
+    elif bad == "load":
+        monkeypatch.setattr(os, "getloadavg", lambda: (22, 1, 1))
+    elif bad == "cold":
+        with B.locked(p):
+            B.update(p, wide["id"], started=time.time())
+    elif bad == "no-guard":
+        monkeypatch.setattr(B, "_guard_ready", lambda *args: False)
+    elif bad == "unsupported":
+        def unsupported():
+            raise OSError("no core scheduling")
+
+        monkeypatch.setattr(A, "get_core_cookie", unsupported)
+    elif bad == "opt-out":
+        B.set_settings(p, overbook_pct=0)
+    else:
+        (p.broker / B.timing.FILE).write_text("bad")
+    assert "CPU:" in reasons(p)[waiter["id"]]
+
+
+def test_timing_busy_host_and_warm_service_recovery(p, idle_cpu, used, monkeypatch):
+    jobs, clock, sample = idle_cpu
+    waiter = lease(p, "new", state="waiting", cpus=12, ram_gib=1)
+    sample()
+    assert reasons(p)[waiter["id"]] is None
+    with monkeypatch.context() as patch:
+        patch.setattr(B.timing, "_busy_usec", lambda: int(clock[0] * 1_600_000 + 2_000_000))
+        assert "CPU:" in reasons(p)[waiter["id"]]  # machine burst, before loadavg notices
+    clock[0] += 5
+    sample(1)
+    assert "CPU:" in reasons(p)[waiter["id"]]  # the previous window cannot survive a gap
+    for _ in range(5):
+        used[jobs[1]["scope"]]["cpu_usec"] += 500_000  # half a thread of eight
+        sample(1)
+    assert reasons(p)[waiter["id"]] is None
+
+
+def test_real_timing_cookie_is_inherited_across_exec(q):
+    probe = ("import ctypes; c=ctypes.c_uint64(); "
+             "assert ctypes.CDLL(None).prctl(62,0,0,0,ctypes.byref(c)) == 0; print(c.value)")
+    result = broker("run", "--kind", "script", "--no-standby", "--ram-gib", "1",
+                    "--", sys.executable, "-c", probe)
+    assert result.returncode == 0, result.stderr
+    assert int(result.stdout.strip()) != 0
+
+
 def test_no_standby_cannot_retrofit_nested_run(p, monkeypatch):
     outer = lease(p, "outer", standby_mib=GIB)
     monkeypatch.setenv("BROKER_LEASE", outer["id"])
@@ -2509,6 +2657,24 @@ def test_a_shed_card_waits_for_the_user_after_a_reboot(fake, q, p, monkeypatch):
     assert B._to_requeue(p) == []
     B.requeue_stopped(p)
     assert G.read_card(p, job)["state"] == "interrupted"
+
+
+def test_shed_marker_settles_if_another_requeue_wins(fake, p, no_units, monkeypatch):
+    job = "00001-t-x"
+    card_file(p, job, "interrupted", pid=None, pgid=None)
+    with B.locked(p):
+        B._write_requeue(p, [job])
+    requeue = G.requeue
+
+    def other_first(paths, card_id):
+        requeue(paths, card_id)  # took the queue lock just before this guard
+        return requeue(paths, card_id)  # raises: now waiting
+
+    monkeypatch.setattr(G, "requeue", other_first)
+    B.requeue_stopped(p)
+    card = G.read_card(p, job)
+    assert card["state"] == "waiting" and len(card["attempts"]) == 1
+    assert B._to_requeue(p) == []
 
 
 def test_a_shed_card_goes_back_in_the_same_boot(fake, q, p, no_units):

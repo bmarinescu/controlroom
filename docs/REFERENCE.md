@@ -110,7 +110,7 @@ On stderr: `[broker] NAME: waiting N s: WHY` (at the start, on each change, ever
 | `--vram-mib N`, `--gpu` | the VRAM need (above 0 makes it a GPU job); a GPU job |
 | `--prio low\|normal\|high`, `--wait-s S` | default normal; give up after S s in line (exit 75), default 1200 |
 | `--nice N` | `run` only: from the kind's nice (else 0) to 19 |
-| `--no-standby` | `run` only: wait for full admission, never pause for standby and prevent CPU overbooking alongside this job. Put it on the outermost run. Emergency actions and Make room still apply. |
+| `--no-standby` | `run` only: reserve the full request, never pause for standby and protect SMT siblings. Other jobs can use measured idle CPU headroom (section 5.1). Put it on the outermost run. Emergency actions and Make room still apply. |
 
 Refused before it waits (exit 64): nothing after `--`, a program not on `PATH`, an unknown kind,
 `--nice` out of range, a GPU job with no VRAM need or on a config with `gpu.adapter: none`, a limit
@@ -227,9 +227,17 @@ In this order; every reason that holds is listed, joined by `; `:
 | GPU | a GPU job: section 5.2 |
 | class slot | every slot of its class is held, by a running job or from outside |
 
+**Timing-sensitive runs.** If a `--no-standby` job runs or is being admitted, keep its
+full declaration. The broker measures CPU occupancy, load and per-job use. After five
+quiet intervals, a warm CPU scope can release idle thread promises. The wait message
+names the idle promises, busy threads and how many more fit. One smaller job can pass a
+CPU-only blocker if measured capacity allows and no younger CPU job is running. The
+broker requests a Linux core-scheduling cookie to keep unrelated work off sibling threads;
+a warning on stderr reports refusal. This is not a guarantee of exclusive CPU time.
+
 **Overbooking** ([design](DESIGN.md#bounded-overbooking)) can admit ordinary CPU work
 beyond the RAM or thread check. A load below 60% of the budget permits bounded CPU sharing.
-Extra starts need at least 1 GiB free swap, enforced slice limits, a guard heartbeat less
+Ordinary loans need at least 1 GiB free swap, enforced slice limits, a guard heartbeat less
 than 3 seconds old and low memory pressure (host and slice PSI some avg10 and scope full
 avg10 below 1%). Several jobs can borrow unused RAM reservations. Each costs its temporary
 MemoryHigh plus a 512 MiB margin even before its scope appears. The terminal and page say
@@ -649,6 +657,7 @@ the prefix; units also inherit the broker's timings and `PATH`.
                     room's state and steps), requeue.json (cards shed this boot), guard.log,
                     gpu_reading.json (the latest GPU reading, shared), .lock, .gpu.lock,
                     .ticket, .guard.lock, .guard.spawned, .standby-v2 (guard heartbeat)
+                    .cpu-window (recent host and per-scope CPU counters; expires after 3 s)
   locks/            gpu.lock, CLASS.N.lock
   room/             token (0600), page.log, alerts.jsonl, alerts_seen.json, alerts_state.json,
                     .alerts.lock

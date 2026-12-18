@@ -45,9 +45,9 @@ directly. Everything heavier goes through `controlroom`:
 
   Keep `--name` stable across repeated runs: the broker learns their peaks.
   Use `--no-standby` on the **outermost** run for timing tests, network
-  timeouts or benchmarks. That job waits for normal admission instead of
-  borrowing RAM, and prevents CPU overbooking alongside it. It does not get
-  exclusive cores. Example:
+  timeouts or benchmarks. The job keeps its full request and the broker asks
+  Linux to protect its sibling hardware threads. Other work can use measured
+  idle CPU capacity. Do not assume exclusive CPU time. Example:
   ```sh
   controlroom run --kind suite --name latency --no-standby -- pytest tests/latency
   ```

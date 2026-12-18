@@ -60,9 +60,11 @@ Under pressure the guard can park it, then resume the same process. Don't retry 
 controlroom run --no-standby --kind suite --name latency -- pytest tests/latency
 ```
 
-It waits for normal admission and prevents CPU overbooking while it runs. It doesn't get
-exclusive cores or immunity from emergency memory actions or Make room. A nested run
-inherits its parent's limits; it cannot escape standby.
+It reserves the full request and never pauses for standby. The broker asks Linux to keep
+unrelated work off sibling hardware threads, but can still admit work when measurements
+show idle CPU reservations and enough headroom. It cannot guarantee exclusive CPU time.
+Emergency memory actions and Make room still apply. A nested run inherits its parent's
+limits; it cannot escape standby.
 
 ## Kinds (`run --kind`)
 

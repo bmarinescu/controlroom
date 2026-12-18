@@ -134,7 +134,7 @@ from controlroom.config import Paths
 ROOT = config.ROOT  # controlroom's checkout: the units' working directory
 SCRIPT = config.BIN / "gpujob"  # what a dispatcher unit runs
 # The modules whose change restarts the dispatcher between jobs (code_version).
-WATCHED = ("queue.py", "broker.py", "adapters.py", "config.py", "projects.py")
+WATCHED = ("queue.py", "broker.py", "adapters.py", "config.py", "projects.py", "timing.py")
 STATES = ("waiting", "running", "done", "failed", "cancelled", "interrupted")
 PRIOS = (0, 1, 2)  # 2 high, 1 normal (default), 0 low
 EXIT_INTERRUPTED = 75  # EX_TEMPFAIL: the job died without an exit code; requeue it

@@ -152,8 +152,11 @@ start with a temporary 2 GiB memory throttle each. They keep their normal hard l
 If the budget shrinks, the guard parks the newest borrowers first. Frozen jobs still hold
 memory. Recovery admits one eligible job at a time after five stable seconds.
 
-Use `run --no-standby` to wait for full admission and prevent CPU overbooking alongside
-a timing-sensitive job. This doesn't reserve exclusive cores or stop emergency measures.
+**Timing tests.** Use `run --no-standby` for jobs with deadlines. They keep their full
+reservation, and controlroom asks Linux to keep unrelated work off sibling hardware
+threads. A service that reserved eight threads but barely uses one needn't block your
+next build: the guard checks recent CPU use and leaves headroom for the timing job.
+This doesn't guarantee exclusive CPU time or stop emergency measures.
 `controlroom settings --overbook-pct 0` disables **new** loans. [See the safety checks](docs/DESIGN.md#bounded-overbooking).
 
 **GPU.** No VRAM loans. Each GPU job counts at the larger of its declaration and its

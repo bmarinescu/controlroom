@@ -21,6 +21,7 @@ src/controlroom/
   adapters.py            everything machine-specific: NVIDIA, notify-send, systemd, cgroups
   queue.py               the job queue
   broker.py              the resource broker
+  timing.py              local CPU measurements and timing-job admission headroom
   resume.py              pick-up after a reboot
   room.py                the page's state, alerts, controls, token, launcher
   server.py              the HTTP server: routes and request checks
@@ -103,7 +104,7 @@ admitted with 0 declared VRAM beside other GPU jobs. Any job that takes VRAM it 
 measured and counted all the same (section 5).
 
 Any job may pass `--vram-mib N` (N > 0 makes it a GPU job), `--gpu` (then a VRAM need above 0 is
-required: refused otherwise, exit 64), `--nice N`, `--no-standby` (normal admission and no CPU overbooking alongside the run).
+required: refused otherwise, exit 64), `--nice N`, `--no-standby` (full RAM and protected CPU headroom).
 
 ## 5. GPU accounting
 
@@ -223,11 +224,36 @@ threads and starts in this pass must still fit the budget. A cold job is less th
 60 seconds old or not positively measured as ordinary work. When load rises, the
 extra seats disappear; the kernel time-slices work already running.
 
+**Timing jobs.** `run --no-standby` always reserves its full RAM and CPU request. Locally,
+the guard samples `cpu.stat` for each scope and busy CPU ticks from `/proc/stat`. Five
+consecutive intervals make a window. Every reader also checks for bursts since publication.
+Missing scopes, cold starts (under 60 s), protected work, GPU jobs, cards, and unscoped
+reservations keep their full thread charge. An ordinary CPU scope is idle only if its peak
+stays at or below 10% of its declaration (minimum threshold 0.25 thread) throughout.
+
+Beside a timing job, or when considering one, use the larger of rounded-up one-minute load
+and measured peak busy threads. Call this B, the idle declarations I and hardware threads H.
+Reclaim at most I − B − 1 promises, never more than `cpu_budget × overbook_pct / 100`, and
+none at B ≥ 60% of H. Independently require non-idle promises plus B, one spare thread,
+the new work and the SMT allowance to fit H. Count each start immediately. A missing or
+stale window, a stopped guard or zero overbooking restores configured promise accounting.
+Status keeps showing original promises; the wait reason says how many threads fit now.
+
+The broker asks Linux for a separate [core-scheduling cookie](https://docs.kernel.org/admin-guide/hw-vuln/core-scheduling.html)
+for each local timing job. Children inherit it. For a pre-upgrade timing job it puts the
+cookie on new neighbours instead. On SMT reserve one sibling per recently active protected
+thread plus one, capped at the declaration; reserve all siblings before measurement.
+If the kernel lacks core scheduling, do not reclaim idle CPU on SMT. Sibling isolation is
+not exclusive CPU time: the scheduler can still time-slice a core.
+
+When a wide waiter lacks only CPU under this measured rule, let one smaller request that
+fits use the gap. Check the head again on every pass; a younger running CPU job closes
+the gap to further bypasses. This never skips a RAM, GPU or class constraint.
+
 **RAM.** The line is still decided under one lock, with GPU and class checks unchanged.
-Several loans can coexist. Both thread and RAM lending require a recent guard heartbeat,
+Several loans can coexist. Ordinary CPU and RAM lending require a recent guard heartbeat,
 working slice limits and healthy pressure readings. No new loans during Make room, a
-freeze, or a stop. A `run --no-standby` job gets the configured base budget, not the
-machine's hardware thread count. It neither borrows nor permits overbooking beside it.
+freeze, or a stop. No RAM standby alongside a timing job.
 
 1. Take the smaller of MemAvailable above the floor and room to the slice's actual
    MemoryHigh, counting anonymous, shared and kernel memory. Charge normal jobs their

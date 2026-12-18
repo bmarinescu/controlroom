@@ -15,6 +15,7 @@ Standard library only: the system python and the tests' venv both run it."""
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 import re
@@ -379,3 +380,40 @@ def unit_result(scope: str) -> str | None:
         print(f"[broker] {scope}: how it ended is unknown: {e}", file=sys.stderr, flush=True)
         return None
     return r.stdout.strip() or None
+
+
+# --- kernel: core scheduling ---------------------------------------------------------------------
+
+PR_SCHED_CORE = 62
+PR_SCHED_CORE_GET = 0
+PR_SCHED_CORE_CREATE = 1
+PIDTYPE_PID = 0
+PIDTYPE_TGID = 1
+
+_LIBC: ctypes.CDLL | None = None
+
+
+def _libc() -> ctypes.CDLL:
+    global _LIBC
+    if _LIBC is None:
+        _LIBC = ctypes.CDLL(None, use_errno=True)
+    return _LIBC
+
+
+def set_core_cookie() -> str | None:
+    """Give this process a fresh core-scheduling cookie (PR_SCHED_CORE_CREATE, PIDTYPE_TGID),
+    keeping processes without the same cookie off its sibling hardware threads. Survives exec and
+    is inherited by children. Returns None on success, or the OS error string if the kernel
+    refuses."""
+    if _libc().prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, 0, PIDTYPE_TGID, 0) != 0:
+        return os.strerror(ctypes.get_errno())
+    return None
+
+
+def get_core_cookie() -> int:
+    """This thread's core-scheduling cookie (0: none). Raises OSError if the kernel refuses."""
+    cookie = ctypes.c_uint64(0)
+    if _libc().prctl(PR_SCHED_CORE, PR_SCHED_CORE_GET, 0, PIDTYPE_PID, ctypes.byref(cookie)) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return cookie.value
